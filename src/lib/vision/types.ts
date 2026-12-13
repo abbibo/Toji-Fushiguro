@@ -108,6 +108,8 @@ export interface MovementMetrics {
   wristVerticalVelocity: number;
   hipToShoulderDeltaY: number | null;
   ankleToShoulderDeltaY: number | null;
+  shoulderToWristDeltaY: number | null;
+  isPushUpStance: boolean;
   chestDepthRatio: number;
   estimatedCameraView: CameraViewEstimate;
   dominantSide: "left" | "right" | "both";

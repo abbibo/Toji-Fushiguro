@@ -270,6 +270,8 @@ export class PoseTrackContinuityManager {
           wristVerticalVelocity: 0,
           hipToShoulderDeltaY: null,
           ankleToShoulderDeltaY: null,
+          shoulderToWristDeltaY: null,
+          isPushUpStance: false,
           chestDepthRatio: 0,
           estimatedCameraView: "unknown",
           dominantSide: "both",

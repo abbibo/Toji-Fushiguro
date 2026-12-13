@@ -44,9 +44,11 @@ export interface RepEngineSnapshot {
 }
 
 /**
- * Deterministic 6-state biomechanical push-up repetition validator combining
- * automatic variation classification, form quality scoring, and occlusion-safe
- * uncertainty gating.
+ * Forgiving, tolerance-based 6-state biomechanical push-up validator.
+ * Accounts for natural variations in camera angle (front vs 45° vs side),
+ * body proportions, and movement speed via multi-signal depth checks
+ * (perspective-adjusted elbow threshold OR relative ROM + shoulder vertical drop)
+ * and sticky coaching feedback banners.
  */
 export class PushUpRepStateMachine {
   private readonly classifier = new PushUpAutoClassifier();
@@ -58,6 +60,10 @@ export class PushUpRepStateMachine {
   private standbyStableSinceMs: number | null = null;
   private repStartMs = 0;
   private lockoutReachedMs = 0;
+  private repStartElbowDeg = 165;
+  private repStartShoulderWristSpanY: number | null = null;
+  private minShoulderWristSpanY: number | null = null;
+  private maxChestDropRatio = 0;
   private minElbowAngleDeg = 180;
   private maxAscentElbowDeg = 0;
   private peakShallowRecoveryDeg = 0;
@@ -70,6 +76,9 @@ export class PushUpRepStateMachine {
   private consecutiveRejectionCount = 0;
   private lastLockedCategory: PushUpCategorySlug = "standard";
 
+  private stickyBannerText: string | null = null;
+  private stickyBannerUntilMs = 0;
+
   public reset(): void {
     this.classifier.reset();
     this.phase = "STANDBY";
@@ -79,6 +88,10 @@ export class PushUpRepStateMachine {
     this.standbyStableSinceMs = null;
     this.repStartMs = 0;
     this.lockoutReachedMs = 0;
+    this.repStartElbowDeg = 165;
+    this.repStartShoulderWristSpanY = null;
+    this.minShoulderWristSpanY = null;
+    this.maxChestDropRatio = 0;
     this.minElbowAngleDeg = 180;
     this.maxAscentElbowDeg = 0;
     this.peakShallowRecoveryDeg = 0;
@@ -89,12 +102,16 @@ export class PushUpRepStateMachine {
     this.lastRepEvent = null;
     this.consecutiveRejectionCount = 0;
     this.lastLockedCategory = "standard";
+    this.stickyBannerText = null;
+    this.stickyBannerUntilMs = 0;
   }
 
   private clearActiveRepAccumulators(): void {
     this.minElbowAngleDeg = 180;
     this.maxAscentElbowDeg = 0;
     this.peakShallowRecoveryDeg = 0;
+    this.maxChestDropRatio = 0;
+    this.minShoulderWristSpanY = null;
     this.repQualitySamples = [];
     this.repPlankSamples = [];
     this.repRejectionCodes.clear();
@@ -107,7 +124,8 @@ export class PushUpRepStateMachine {
   ): number | null {
     const m = packet.metrics;
     if (
-      (category === "archer" || (m.asymmetryIndex !== null && m.asymmetryIndex > 0.16)) &&
+      (category === "archer" ||
+        (m.asymmetryIndex !== null && m.asymmetryIndex > 0.16)) &&
       m.leftElbowAngleDeg !== null &&
       m.rightElbowAngleDeg !== null
     ) {
@@ -116,7 +134,9 @@ export class PushUpRepStateMachine {
     return m.activeElbowAngleDeg;
   }
 
-  private getMajorityRepCategory(fallback: PushUpCategorySlug): PushUpCategorySlug {
+  private getMajorityRepCategory(
+    fallback: PushUpCategorySlug
+  ): PushUpCategorySlug {
     let bestSlug = fallback;
     let bestCount = -1;
     for (const [slug, count] of this.repCategoryVotes.entries()) {
@@ -126,6 +146,27 @@ export class PushUpRepStateMachine {
       }
     }
     return bestSlug;
+  }
+
+  private isBottomDepthSatisfied(
+    packet: TrackingFramePacket,
+    elbowAngle: number,
+    rules: ReturnType<typeof getCategorySpec>["rules"]
+  ): boolean {
+    // Front views exhibit foreshortened Z depth (~10-18 deg higher elbow readings)
+    const viewTolerance = packet.metrics.estimatedCameraView === "front" ? 6 : 0;
+    const effectiveMaxAngle = rules.bottomMaxElbowAngleDeg + viewTolerance;
+    if (elbowAngle <= effectiveMaxAngle) {
+      return true;
+    }
+
+    // Relative range-of-motion fallback: strong elbow flexion + chest drop toward wrist line
+    const flexionDelta = this.repStartElbowDeg - elbowAngle;
+    if (flexionDelta >= 40 && this.maxChestDropRatio >= 0.36 && elbowAngle <= 128) {
+      return true;
+    }
+
+    return false;
   }
 
   private emitRep(params: {
@@ -142,9 +183,15 @@ export class PushUpRepStateMachine {
     if (params.isValid) {
       this.verifiedCount += 1;
       this.consecutiveRejectionCount = 0;
+      this.stickyBannerText = `Rep #${this.verifiedCount} counted! (${params.qualityScore}% form)`;
+      this.stickyBannerUntilMs = params.timestampMs + 2600;
     } else {
       this.rejectedCount += 1;
       this.consecutiveRejectionCount += 1;
+      this.stickyBannerText = `Rep not counted: ${
+        params.correctiveTip ?? params.rejectionReason ?? "Complete full movement"
+      }`;
+      this.stickyBannerUntilMs = params.timestampMs + 2800;
     }
 
     const avgPlank =
@@ -193,14 +240,18 @@ export class PushUpRepStateMachine {
     const elbowAngle = this.resolveEffectiveElbowAngle(packet, evalCategory);
     const formEvaluation = evaluatePushUpForm(packet, evalCategory, this.phase);
 
-    // Gate uncertain / occluded / absent tracking cleanly
+    // Gate standing/walking, absent, or severely occluded frames without counting invalid reps
     if (
       packet.trackingStatus === "no_person" ||
       packet.trackingStatus === "low_confidence" ||
       elbowAngle === null ||
-      (packet.trackingStatus === "partial_occlusion" && packet.confidenceScore < 0.42)
+      !packet.metrics.isPushUpStance ||
+      (packet.trackingStatus === "partial_occlusion" &&
+        packet.confidenceScore < 0.36)
     ) {
-      this.phase = "UNCERTAIN_TRACKING";
+      this.phase = !packet.metrics.isPushUpStance
+        ? "STANDBY"
+        : "UNCERTAIN_TRACKING";
       this.standbyStableSinceMs = null;
       this.clearActiveRepAccumulators();
       return {
@@ -215,14 +266,15 @@ export class PushUpRepStateMachine {
         statusBanner:
           packet.trackingStatus === "no_person"
             ? "Step into camera view and assume a push-up stance."
-            : "Tracking confidence low — keep full body visible without obstruction.",
+            : !packet.metrics.isPushUpStance
+            ? "Drop into a push-up plank to start counting automatically."
+            : "Tracking confidence low — keep shoulders, elbows, and hands visible.",
         isUncertain: true,
         consecutiveRejectionCount: this.consecutiveRejectionCount,
         fatigueWarning: null,
       };
     }
 
-    // Recover from UNCERTAIN_TRACKING back to STANDBY
     if (this.phase === "UNCERTAIN_TRACKING") {
       this.phase = "STANDBY";
       this.standbyStableSinceMs = null;
@@ -232,6 +284,23 @@ export class PushUpRepStateMachine {
       this.repQualitySamples.push(formEvaluation.qualityScore);
       if (packet.metrics.bodyAlignmentAngleDeg !== null) {
         this.repPlankSamples.push(packet.metrics.bodyAlignmentAngleDeg);
+      }
+      if (
+        packet.metrics.shoulderToWristDeltaY !== null &&
+        this.repStartShoulderWristSpanY !== null &&
+        this.repStartShoulderWristSpanY > 0.04
+      ) {
+        const curSpan = packet.metrics.shoulderToWristDeltaY;
+        if (
+          this.minShoulderWristSpanY === null ||
+          curSpan < this.minShoulderWristSpanY
+        ) {
+          this.minShoulderWristSpanY = curSpan;
+        }
+        const dropRatio =
+          (this.repStartShoulderWristSpanY - curSpan) /
+          Math.max(this.repStartShoulderWristSpanY, 0.06);
+        this.maxChestDropRatio = Math.max(this.maxChestDropRatio, dropRatio);
       }
       if (classification.category !== "uncertain") {
         this.repCategoryVotes.set(
@@ -253,33 +322,40 @@ export class PushUpRepStateMachine {
     const inPlankRange =
       packet.metrics.bodyAlignmentAngleDeg === null ||
       rules.allowElevatedHips ||
-      packet.metrics.bodyAlignmentAngleDeg >= rules.minPlankAlignmentDeg - 18;
+      packet.metrics.bodyAlignmentAngleDeg >= rules.minPlankAlignmentDeg - 15;
 
-    let statusBanner = formEvaluation.primaryCue ?? `${spec.shortName} form looks clean.`;
+    let statusBanner =
+      formEvaluation.primaryCue ?? `${spec.shortName} form looks clean.`;
 
     switch (this.phase) {
       case "STANDBY": {
-        if (elbowAngle >= rules.lockoutMinElbowAngleDeg - 4 && inPlankRange) {
+        if (elbowAngle >= rules.lockoutMinElbowAngleDeg - 5 && inPlankRange) {
           if (this.standbyStableSinceMs === null) {
             this.standbyStableSinceMs = packet.timestampMs;
           }
-          if (packet.timestampMs - this.standbyStableSinceMs >= 160) {
+          if (packet.timestampMs - this.standbyStableSinceMs >= 140) {
             this.phase = "STARTING_POSITION";
-            statusBanner = "Ready — begin lowering your chest with control.";
+            statusBanner = "Ready — lower your chest with control.";
           } else {
             statusBanner = "Hold starting plank position...";
           }
         } else {
           this.standbyStableSinceMs = null;
           statusBanner =
-            elbowAngle < rules.lockoutMinElbowAngleDeg - 4
-              ? "Extend your arms fully at the top to begin tracking."
-              : "Align shoulders, hips, and ankles to start.";
+            elbowAngle < rules.lockoutMinElbowAngleDeg - 5
+              ? "Straighten your arms at the top to begin."
+              : "Align shoulders and hips to start.";
         }
         break;
       }
 
       case "STARTING_POSITION": {
+        // Keep updating baseline top elbow/shoulder span while in top lockout
+        this.repStartElbowDeg = Math.max(elbowAngle, rules.lockoutMinElbowAngleDeg);
+        if (packet.metrics.shoulderToWristDeltaY !== null) {
+          this.repStartShoulderWristSpanY = packet.metrics.shoulderToWristDeltaY;
+        }
+
         if (elbowAngle < rules.startTriggerElbowAngleDeg) {
           this.clearActiveRepAccumulators();
           this.repStartMs = packet.timestampMs;
@@ -287,7 +363,7 @@ export class PushUpRepStateMachine {
           this.peakShallowRecoveryDeg = elbowAngle;
           recordFrameSample();
           this.phase = "DESCENDING";
-          statusBanner = formEvaluation.primaryCue ?? "Lowering — keep core tight.";
+          statusBanner = formEvaluation.primaryCue ?? "Lowering chest...";
         }
         break;
       }
@@ -297,30 +373,40 @@ export class PushUpRepStateMachine {
         if (elbowAngle < this.minElbowAngleDeg) {
           this.minElbowAngleDeg = elbowAngle;
         }
-        if (elbowAngle <= rules.bottomMaxElbowAngleDeg) {
+
+        if (this.isBottomDepthSatisfied(packet, elbowAngle, rules)) {
           this.phase = "BOTTOM_POSITION";
-          statusBanner = formEvaluation.primaryCue ?? "Depth reached — press up smoothly.";
-        } else if (elbowAngle > this.minElbowAngleDeg + 10) {
-          // User reversed direction before achieving required bottom depth
+          // Clear old sticky banner once athlete reaches real depth on next rep
+          this.stickyBannerUntilMs = 0;
+          statusBanner =
+            formEvaluation.primaryCue ?? "Depth reached — press up!";
+        } else if (elbowAngle > this.minElbowAngleDeg + 12) {
           this.peakShallowRecoveryDeg = Math.max(
             this.peakShallowRecoveryDeg,
             elbowAngle
           );
-          if (this.peakShallowRecoveryDeg >= rules.lockoutMinElbowAngleDeg - 6) {
-            const repCat = this.getMajorityRepCategory(evalCategory);
-            this.emitRep({
-              timestampMs: packet.timestampMs,
-              category: repCat,
-              confidence: classification.confidence,
-              uncertain: classification.category === "uncertain",
-              isValid: false,
-              rejectionReason: "insufficient_depth",
-              correctiveTip: "Lower your chest further.",
-              qualityScore: 42,
-            });
+          if (this.peakShallowRecoveryDeg >= rules.lockoutMinElbowAngleDeg - 4) {
+            // Only count as an attempted shallow rep if they genuinely descended (>=22° bend)
+            const meaningfulAttempt =
+              this.repStartElbowDeg - this.minElbowAngleDeg >= 22 &&
+              this.minElbowAngleDeg < 140;
+            if (meaningfulAttempt) {
+              const repCat = this.getMajorityRepCategory(evalCategory);
+              this.emitRep({
+                timestampMs: packet.timestampMs,
+                category: repCat,
+                confidence: classification.confidence,
+                uncertain: classification.category === "uncertain",
+                isValid: false,
+                rejectionReason: "insufficient_depth",
+                correctiveTip: `Lower chest slightly further (reached ${Math.round(
+                  this.minElbowAngleDeg
+                )}°).`,
+                qualityScore: 48,
+              });
+            }
             this.clearActiveRepAccumulators();
             this.phase = "STARTING_POSITION";
-            statusBanner = "Rep not counted: Lower your chest further.";
           }
         }
         break;
@@ -334,7 +420,8 @@ export class PushUpRepStateMachine {
         if (elbowAngle >= this.minElbowAngleDeg + 7) {
           this.maxAscentElbowDeg = elbowAngle;
           this.phase = "ASCENDING";
-          statusBanner = formEvaluation.primaryCue ?? "Drive up to full arm extension.";
+          statusBanner =
+            formEvaluation.primaryCue ?? "Press up to full extension.";
         }
         break;
       }
@@ -347,8 +434,8 @@ export class PushUpRepStateMachine {
         if (elbowAngle >= rules.lockoutMinElbowAngleDeg) {
           this.lockoutReachedMs = packet.timestampMs;
           this.phase = "LOCKOUT_CHECK";
-        } else if (elbowAngle < this.maxAscentElbowDeg - 12) {
-          // Started another descent without locking out at top
+        } else if (elbowAngle < this.maxAscentElbowDeg - 14) {
+          // Started next rep without extending back near lockout
           const repCat = this.getMajorityRepCategory(evalCategory);
           this.emitRep({
             timestampMs: packet.timestampMs,
@@ -357,22 +444,20 @@ export class PushUpRepStateMachine {
             uncertain: classification.category === "uncertain",
             isValid: false,
             rejectionReason: "incomplete_lockout",
-            correctiveTip: "Extend your arms fully at the top.",
-            qualityScore: 48,
+            correctiveTip: "Extend your arms at the top before the next rep.",
+            qualityScore: 52,
           });
           this.clearActiveRepAccumulators();
           this.repStartMs = packet.timestampMs;
           this.minElbowAngleDeg = elbowAngle;
           this.phase = "DESCENDING";
-          statusBanner = "Rep not counted: Extend your arms fully at the top.";
         }
         break;
       }
 
       case "LOCKOUT_CHECK": {
         recordFrameSample();
-        if (elbowAngle < rules.lockoutMinElbowAngleDeg - 6) {
-          // Dropped immediately before stabilizing lockout
+        if (elbowAngle < rules.lockoutMinElbowAngleDeg - 8) {
           const repCat = this.getMajorityRepCategory(evalCategory);
           this.emitRep({
             timestampMs: packet.timestampMs,
@@ -381,8 +466,8 @@ export class PushUpRepStateMachine {
             uncertain: classification.category === "uncertain",
             isValid: false,
             rejectionReason: "incomplete_lockout",
-            correctiveTip: "Extend your arms fully at the top.",
-            qualityScore: 52,
+            correctiveTip: "Extend your arms at the top before dropping again.",
+            qualityScore: 54,
           });
           this.clearActiveRepAccumulators();
           this.repStartMs = packet.timestampMs;
@@ -393,7 +478,7 @@ export class PushUpRepStateMachine {
 
         const lockoutHoldMs = packet.timestampMs - this.lockoutReachedMs;
         const repDurationMs = packet.timestampMs - this.repStartMs;
-        if (lockoutHoldMs >= 50 || repDurationMs >= rules.minRepDurationMs) {
+        if (lockoutHoldMs >= 40 || repDurationMs >= rules.minRepDurationMs) {
           const repCat = this.getMajorityRepCategory(evalCategory);
           const repRules = getCategorySpec(repCat).rules;
           const avgQuality =
@@ -404,9 +489,12 @@ export class PushUpRepStateMachine {
                 )
               : formEvaluation.qualityScore;
 
-          // Evaluate dominant rejection fault across rep frames (>= 25% of frames)
+          // Only reject on sustained severe form breakdown (>= 40% of rep frames)
           let primaryRejection: { code: string; tip: string } | null = null;
-          const frameThreshold = Math.max(2, Math.floor(this.repQualitySamples.length * 0.25));
+          const frameThreshold = Math.max(
+            3,
+            Math.floor(this.repQualitySamples.length * 0.4)
+          );
           for (const [code, data] of this.repRejectionCodes.entries()) {
             if (data.count >= frameThreshold) {
               primaryRejection = { code, tip: data.tip };
@@ -422,10 +510,9 @@ export class PushUpRepStateMachine {
               uncertain: classification.category === "uncertain",
               isValid: false,
               rejectionReason: "too_fast",
-              correctiveTip: "Control your tempo — avoid bouncing through reps.",
-              qualityScore: Math.min(avgQuality, 54),
+              correctiveTip: "Slow slightly — control your descent and press.",
+              qualityScore: Math.min(avgQuality, 50),
             });
-            statusBanner = "Rep not counted: Control your tempo.";
           } else if (primaryRejection) {
             this.emitRep({
               timestampMs: packet.timestampMs,
@@ -437,7 +524,6 @@ export class PushUpRepStateMachine {
               correctiveTip: primaryRejection.tip,
               qualityScore: Math.min(avgQuality, 55),
             });
-            statusBanner = `Rep not counted: ${primaryRejection.tip}`;
           } else if (avgQuality < repRules.minQualityScoreToCount) {
             this.emitRep({
               timestampMs: packet.timestampMs,
@@ -447,10 +533,10 @@ export class PushUpRepStateMachine {
               isValid: false,
               rejectionReason: "form_breakdown",
               correctiveTip:
-                formEvaluation.primaryCue ?? "Maintain stricter plank and elbow control.",
+                formEvaluation.primaryCue ??
+                "Keep your core tight and finish full range.",
               qualityScore: avgQuality,
             });
-            statusBanner = "Rep not counted: Maintain clean plank alignment.";
           } else {
             this.emitRep({
               timestampMs: packet.timestampMs,
@@ -462,7 +548,6 @@ export class PushUpRepStateMachine {
               correctiveTip: null,
               qualityScore: avgQuality,
             });
-            statusBanner = `Rep #${this.verifiedCount} verified (${avgQuality}% form)`;
           }
 
           this.clearActiveRepAccumulators();
@@ -472,9 +557,16 @@ export class PushUpRepStateMachine {
       }
     }
 
+    if (
+      this.stickyBannerText &&
+      packet.timestampMs <= this.stickyBannerUntilMs
+    ) {
+      statusBanner = this.stickyBannerText;
+    }
+
     const fatigueWarning =
       this.consecutiveRejectionCount >= 3
-        ? "3 consecutive reps missed form targets — take a 30–60s rest or switch to Knee/Incline Push-Ups to avoid strain."
+        ? "3 consecutive reps missed targets — check camera framing or take a 30s rest."
         : null;
 
     return {

@@ -161,23 +161,27 @@ export function evaluatePushUpForm(
     }
   }
 
-  // 4. Phase-contextual elbow feedback (depth / lockout cues)
+  // 4. Phase-contextual elbow feedback (depth cues as gentle warnings)
+  const effectiveBottomThreshold =
+    rules.bottomMaxElbowAngleDeg +
+    (m.estimatedCameraView === "front" ? 6 : 0);
   if (
     repPhase === "BOTTOM_POSITION" &&
     m.activeElbowAngleDeg !== null &&
-    m.activeElbowAngleDeg > rules.bottomMaxElbowAngleDeg
+    m.activeElbowAngleDeg > effectiveBottomThreshold
   ) {
     const elbowJoints = [POSE_LANDMARK.LEFT_ELBOW, POSE_LANDMARK.RIGHT_ELBOW];
     violations.push({
       code: "insufficient_depth",
       severity: "warning",
-      message: "Lower your chest further.",
+      message: "Lower your chest slightly further.",
       affectedJoints: elbowJoints,
-      penalty: 16,
+      penalty: 12,
     });
     setJoint(elbowJoints, "warn");
   }
 
+  // Keep mild posture cues subtle; penalize mildly so natural variance doesn't break valid counts
   const totalPenalty = violations.reduce((sum, v) => sum + v.penalty, 0);
   const qualityScore = Math.max(0, Math.min(100, Math.round(100 - totalPenalty)));
   const hasRejectionFault = violations.some((v) => v.severity === "rejection");

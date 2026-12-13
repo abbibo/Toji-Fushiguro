@@ -248,6 +248,7 @@ export function computeMovementMetrics(
   let torsoPitchDeg: number | null = null;
   let hipToShoulderDeltaY: number | null = null;
   let ankleToShoulderDeltaY: number | null = null;
+  let shoulderToWristDeltaY: number | null = null;
 
   const shoulderMid =
     isReliable(ls, 0.32) && isReliable(rs, 0.32)
@@ -276,6 +277,19 @@ export function computeMovementMetrics(
       ? ra
       : null;
 
+  const wristMidCheck =
+    isReliable(lw, 0.32) && isReliable(rw, 0.32)
+      ? midpoint(lw, rw)
+      : isReliable(lw, 0.32)
+      ? lw
+      : isReliable(rw, 0.32)
+      ? rw
+      : null;
+
+  if (shoulderMid && wristMidCheck) {
+    shoulderToWristDeltaY = wristMidCheck.y - shoulderMid.y;
+  }
+
   if (shoulderMid && hipMid) {
     hipToShoulderDeltaY = hipMid.y - shoulderMid.y;
     const anchor = ankleMid ?? hipMid;
@@ -284,6 +298,8 @@ export function computeMovementMetrics(
     }
     const dx = Math.abs(anchor.x - shoulderMid.x);
     const dy = anchor.y - shoulderMid.y;
+    // In front views, 2D dx/dy compresses depth; require realistic minimum torso depth (0.28m)
+    // and prefer 2D hip-to-shoulder vertical delta so floor push-ups never read as +35 deg Incline.
     if (
       cameraView === "front" &&
       wls &&
@@ -298,9 +314,31 @@ export function computeMovementMetrics(
       );
       const wdy = wmHip.y - wmShoulder.y;
       const wdz = Math.abs(wmHip.z - wmShoulder.z);
-      torsoPitchDeg = (Math.atan2(wdy, Math.max(wdz, 0.05)) * 180) / Math.PI;
+      const worldPitch = (Math.atan2(wdy, Math.max(wdz, 0.28)) * 180) / Math.PI;
+      // Floor front push-ups keep hipToShoulderDeltaY <= 0.14; clamp spurious front Z-tilt
+      torsoPitchDeg =
+        hipToShoulderDeltaY <= 0.14 ? Math.min(worldPitch, 14) : worldPitch;
     } else {
       torsoPitchDeg = (Math.atan2(dy, Math.max(dx, 0.04)) * 180) / Math.PI;
+    }
+  }
+
+  // Detect upright standing/walking vs horizontal/inclined push-up stance
+  let isPushUpStance = true;
+  if (
+    shoulderMid &&
+    hipMid &&
+    ankleMid &&
+    hipToShoulderDeltaY !== null &&
+    ankleToShoulderDeltaY !== null
+  ) {
+    const verticallyStackedStanding =
+      ankleToShoulderDeltaY > 0.36 &&
+      hipToShoulderDeltaY > 0.17 &&
+      (shoulderToWristDeltaY === null ||
+        wristMidCheck!.y < hipMid.y + 0.10);
+    if (verticallyStackedStanding) {
+      isPushUpStance = false;
     }
   }
 
@@ -377,6 +415,8 @@ export function computeMovementMetrics(
     wristVerticalVelocity,
     hipToShoulderDeltaY,
     ankleToShoulderDeltaY,
+    shoulderToWristDeltaY,
+    isPushUpStance,
     chestDepthRatio,
     estimatedCameraView: cameraView,
     dominantSide,

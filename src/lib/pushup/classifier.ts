@@ -51,15 +51,20 @@ export class PushUpAutoClassifier {
     if (
       packet.trackingStatus === "no_person" ||
       packet.trackingStatus === "low_confidence" ||
-      packet.confidenceScore < 0.45
+      packet.confidenceScore < 0.38 ||
+      !packet.metrics.isPushUpStance
     ) {
       return {
         category: "uncertain",
         confidence: packet.confidenceScore,
         topCandidate: "standard",
         secondCandidate: "wide",
-        reason: "Insufficient pose confidence for automatic classification",
-        cameraGuidance: "Ensure full upper body and hips are clearly visible.",
+        reason: !packet.metrics.isPushUpStance
+          ? "Standing or walking detected — assume push-up stance to classify"
+          : "Insufficient pose confidence for automatic classification",
+        cameraGuidance: !packet.metrics.isPushUpStance
+          ? "Drop into your push-up position to begin automatic tracking."
+          : "Ensure upper body and hands are clearly visible.",
       };
     }
 
@@ -75,10 +80,13 @@ export class PushUpAutoClassifier {
       this.peakRecentAsymmetry *= Math.exp(-dtDecaySec / 2.2);
     }
 
-    this.peakRecentShoulderVel = Math.max(
-      this.peakRecentShoulderVel,
-      m.shoulderVerticalVelocity
-    );
+    // Only capture explosive velocity spikes while hands stay below shoulders in push-up stance
+    if (m.isPushUpStance && (m.shoulderToWristDeltaY ?? 0.1) > 0.02) {
+      this.peakRecentShoulderVel = Math.max(
+        this.peakRecentShoulderVel,
+        m.shoulderVerticalVelocity
+      );
+    }
     if (m.asymmetryIndex !== null) {
       this.peakRecentAsymmetry = Math.max(
         this.peakRecentAsymmetry,
@@ -124,12 +132,16 @@ export class PushUpAutoClassifier {
       scores.standard -= 0.25;
     }
 
-    // 3. Incline vs Decline (torso pitch relative to horizontal; exclude airborne explosive pop)
+    // 3. Incline vs Decline (torso pitch relative to horizontal; in front view require strong 2D vertical hip separation)
+    const frontInclineConfirmed =
+      m.estimatedCameraView !== "front" ||
+      ((m.hipToShoulderDeltaY ?? 0) > 0.16 && pitch > 24);
     const isInclinePitch =
       !isPikePosture &&
       kneeAngle >= 135 &&
       pitch > 21 &&
       pitch < 55 &&
+      frontInclineConfirmed &&
       this.peakRecentShoulderVel < 0.55;
     const isDeclinePitch =
       !isPikePosture &&

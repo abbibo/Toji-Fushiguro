@@ -291,8 +291,9 @@ export function LiveCoachView() {
           speakOrChime(evt.correctiveTip, false);
         }
       } else if (
+        snapshot.formEvaluation.hasRejectionFault &&
         snapshot.formEvaluation.primaryCue &&
-        snapshot.phase === "DESCENDING"
+        snapshot.phase === "BOTTOM_POSITION"
       ) {
         speakOrChime(snapshot.formEvaluation.primaryCue, false);
       }
@@ -722,175 +723,214 @@ export function LiveCoachView() {
               </div>
             </div>
           ) : (
-            <div className="relative flex min-h-[420px] w-full flex-1 items-center justify-center bg-[#070B11] overflow-hidden">
-              <div
-                className="relative w-full max-h-[75vh]"
-                style={{
-                  aspectRatio:
-                    mode === "camera"
-                      ? `${videoDims.width} / ${videoDims.height}`
-                      : "16 / 9",
-                }}
-              >
-                {mode === "camera" ? (
-                  <video
-                    ref={videoRef}
-                    playsInline
-                    muted
-                    onLoadedMetadata={syncVideoDimensions}
-                    onResize={syncVideoDimensions}
-                    className={`h-full w-full object-contain ${
-                      settings.mirrorVideo ? "-scale-x-100" : ""
-                    }`}
-                  />
-                ) : (
-                  <div
-                    className="absolute inset-0"
-                    style={{
-                      backgroundImage:
-                        "linear-gradient(to right, rgba(51,65,85,0.22) 1px, transparent 1px), linear-gradient(to bottom, rgba(51,65,85,0.22) 1px, transparent 1px), radial-gradient(circle at top, #102030 0%, #06090E 75%)",
-                      backgroundSize: "48px 48px, 48px 48px, 100% 100%",
-                    }}
-                  >
-                    <div className="absolute inset-x-0 top-[73%] h-0.5 bg-emerald-500/30" />
-                  </div>
-                )}
-
-                <canvas
-                  ref={canvasRef}
-                  width={mode === "camera" ? videoDims.width : 960}
-                  height={mode === "camera" ? videoDims.height : 540}
-                  className="pointer-events-none absolute inset-0 h-full w-full object-contain"
-                />
-              </div>
-
-              {/* Top-Left Giant Rep Counter & Category Classification */}
-              <div className="pointer-events-none absolute left-4 top-4 flex flex-wrap items-start gap-3">
-                <div className="rounded-2xl border border-slate-700/80 bg-[#05070B]/85 px-5 py-3 backdrop-blur-md">
-                  <p className="text-[11px] font-semibold uppercase tracking-widest text-slate-400">
-                    Verified Reps
-                    {targetRepsParam > 0 ? ` / ${targetRepsParam}` : ""}
-                  </p>
-                  <div className="flex items-baseline gap-3">
-                    <span
-                      data-testid="live-rep-count"
-                      className="text-5xl font-black tracking-tight text-emerald-400 tabular-nums sm:text-6xl"
-                    >
-                      {verifiedReps}
-                    </span>
-                    {rejectedReps > 0 ? (
+            <div className="relative flex flex-1 flex-col justify-center overflow-hidden bg-[#070B11]">
+              {/* Top HUD: docked header bar on portrait mobile (<sm), floating corner overlays on sm+ */}
+              <div className="relative z-10 flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/70 bg-[#05070B]/95 px-3 py-2 sm:pointer-events-none sm:absolute sm:inset-x-4 sm:top-4 sm:items-start sm:gap-3 sm:border-0 sm:bg-transparent sm:p-0">
+                <div className="flex flex-wrap items-center gap-2 sm:items-start sm:gap-3">
+                  <div className="rounded-xl border border-slate-700/80 bg-[#05070B]/85 px-3 py-1.5 backdrop-blur-md sm:rounded-2xl sm:px-5 sm:py-3">
+                    <p className="text-[10px] font-semibold uppercase tracking-widest text-slate-400 sm:text-[11px]">
+                      Verified Reps
+                      {targetRepsParam > 0 ? ` / ${targetRepsParam}` : ""}
+                    </p>
+                    <div className="flex items-baseline gap-2 sm:gap-3">
                       <span
-                        data-testid="live-rejected-count"
-                        className="rounded-md bg-rose-500/20 px-2 py-0.5 text-xs font-bold text-rose-300 tabular-nums"
+                        data-testid="live-rep-count"
+                        className="text-3xl font-black tracking-tight text-emerald-400 tabular-nums sm:text-5xl md:text-6xl"
                       >
-                        {rejectedReps} invalid
+                        {verifiedReps}
                       </span>
-                    ) : null}
+                      {rejectedReps > 0 ? (
+                        <span
+                          data-testid="live-rejected-count"
+                          className="rounded-md bg-rose-500/20 px-1.5 py-0.5 text-[11px] font-bold text-rose-300 tabular-nums sm:px-2 sm:text-xs"
+                        >
+                          {rejectedReps} invalid
+                        </span>
+                      ) : null}
+                    </div>
+                  </div>
+
+                  <div className="rounded-xl border border-slate-700/80 bg-[#05070B]/85 px-3 py-1.5 backdrop-blur-md sm:rounded-2xl sm:px-4 sm:py-3">
+                    <p className="text-[10px] font-semibold uppercase tracking-widest text-slate-400 sm:text-[11px]">
+                      Auto-Detected Variation
+                    </p>
+                    <div className="mt-0.5 flex items-center gap-1.5 sm:mt-1 sm:gap-2">
+                      {hudSnapshot?.isUncertain ? (
+                        <span className="inline-flex items-center gap-1 rounded-lg bg-amber-500/20 px-2 py-0.5 text-xs font-bold text-amber-300 sm:gap-1.5 sm:px-2.5 sm:py-1 sm:text-sm">
+                          <AlertTriangle className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
+                          Uncertain Variation
+                        </span>
+                      ) : (
+                        <span
+                          data-testid="live-category-name"
+                          className="text-sm font-bold text-white sm:text-lg"
+                        >
+                          {activeSpec.name}
+                        </span>
+                      )}
+                      <span className="rounded-md bg-slate-800 px-1.5 py-0.5 text-[11px] font-mono text-cyan-300 tabular-nums sm:px-2 sm:text-xs">
+                        {Math.round((hudSnapshot?.classification.confidence ?? 0) * 100)}%
+                      </span>
+                    </div>
+                    <p className="mt-0.5 text-[10px] text-slate-400 sm:mt-1 sm:text-[11px]">
+                      Phase:{" "}
+                      <span className="font-mono font-semibold text-slate-200">
+                        {hudSnapshot?.phase ?? "STANDBY"}
+                      </span>
+                    </p>
                   </div>
                 </div>
 
-                <div className="rounded-2xl border border-slate-700/80 bg-[#05070B]/85 px-4 py-3 backdrop-blur-md">
-                  <p className="text-[11px] font-semibold uppercase tracking-widest text-slate-400">
-                    Auto-Detected Variation
-                  </p>
-                  <div className="mt-1 flex items-center gap-2">
-                    {hudSnapshot?.isUncertain ? (
-                      <span className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500/20 px-2.5 py-1 text-sm font-bold text-amber-300">
-                        <AlertTriangle className="h-4 w-4" />
-                        Uncertain Variation
+                {/* Form Quality & Environment Badge */}
+                <div className="flex flex-col items-end gap-2">
+                  <div className="w-28 rounded-xl border border-slate-700/80 bg-[#05070B]/85 p-2 backdrop-blur-md sm:w-48 sm:rounded-2xl sm:p-3">
+                    <div className="flex items-center justify-between text-[11px] sm:text-xs">
+                      <span className="font-semibold text-slate-300">
+                        <span className="sm:hidden">Form</span>
+                        <span className="hidden sm:inline">Form Quality</span>
                       </span>
-                    ) : (
                       <span
-                        data-testid="live-category-name"
-                        className="text-lg font-bold text-white"
+                        className={`font-bold tabular-nums ${
+                          qualityScore >= 85
+                            ? "text-emerald-400"
+                            : qualityScore >= 65
+                            ? "text-amber-400"
+                            : "text-rose-400"
+                        }`}
                       >
-                        {activeSpec.name}
+                        {qualityScore}%
                       </span>
-                    )}
-                    <span className="rounded-md bg-slate-800 px-2 py-0.5 text-xs font-mono text-cyan-300 tabular-nums">
-                      {Math.round((hudSnapshot?.classification.confidence ?? 0) * 100)}%
-                    </span>
+                    </div>
+                    <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-slate-800 sm:mt-1.5 sm:h-2">
+                      <div
+                        className={`h-full transition-all duration-150 ${
+                          qualityScore >= 85
+                            ? "bg-emerald-500"
+                            : qualityScore >= 65
+                            ? "bg-amber-500"
+                            : "bg-rose-500"
+                        }`}
+                        style={{ width: `${qualityScore}%` }}
+                      />
+                    </div>
                   </div>
-                  <p className="mt-1 text-[11px] text-slate-400">
-                    Phase:{" "}
-                    <span className="font-mono font-semibold text-slate-200">
-                      {hudSnapshot?.phase ?? "STANDBY"}
-                    </span>
-                  </p>
+
+                  {hudPacket?.environment.openCvActive ? (
+                    <div className="hidden rounded-xl border border-slate-700/70 bg-[#05070B]/80 px-3 py-1.5 text-[11px] text-slate-300 backdrop-blur-md sm:block">
+                      Light:{" "}
+                      <strong
+                        className={
+                          hudPacket.environment.lightingStatus === "good"
+                            ? "text-emerald-400"
+                            : "text-amber-400"
+                        }
+                      >
+                        {hudPacket.environment.lightingStatus.replace("_", " ")}
+                      </strong>
+                      {hudPacket.environment.lowLightEnhanced ? (
+                        <span className="ml-1 text-cyan-300">(Boosted)</span>
+                      ) : null}{" "}
+                      · Focus:{" "}
+                      <strong
+                        className={
+                          hudPacket.environment.sharpnessStatus === "sharp"
+                            ? "text-emerald-400"
+                            : "text-amber-400"
+                        }
+                      >
+                        {hudPacket.environment.sharpnessStatus}
+                      </strong>
+                    </div>
+                  ) : null}
                 </div>
               </div>
 
-              {/* Top-Right Form Quality & Environment Badge */}
-              <div className="pointer-events-none absolute right-4 top-4 flex flex-col items-end gap-2">
-                <div className="w-48 rounded-2xl border border-slate-700/80 bg-[#05070B]/85 p-3 backdrop-blur-md">
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="font-semibold text-slate-300">Form Quality</span>
-                    <span
-                      className={`font-bold tabular-nums ${
-                        qualityScore >= 85
-                          ? "text-emerald-400"
-                          : qualityScore >= 65
-                          ? "text-amber-400"
-                          : "text-rose-400"
+              {/* Camera / Simulator Render Stage */}
+              <div className="relative flex min-h-[300px] w-full flex-1 items-center justify-center overflow-hidden bg-[#070B11] sm:min-h-[420px]">
+                <div
+                  className="relative w-full max-h-[70vh] sm:max-h-[75vh]"
+                  style={{
+                    aspectRatio:
+                      mode === "camera"
+                        ? `${videoDims.width} / ${videoDims.height}`
+                        : "16 / 9",
+                  }}
+                >
+                  {mode === "camera" ? (
+                    <video
+                      ref={videoRef}
+                      playsInline
+                      muted
+                      onLoadedMetadata={syncVideoDimensions}
+                      onResize={syncVideoDimensions}
+                      className={`h-full w-full object-contain ${
+                        settings.mirrorVideo ? "-scale-x-100" : ""
                       }`}
-                    >
-                      {qualityScore}%
-                    </span>
-                  </div>
-                  <div className="mt-1.5 h-2 w-full overflow-hidden rounded-full bg-slate-800">
-                    <div
-                      className={`h-full transition-all duration-150 ${
-                        qualityScore >= 85
-                          ? "bg-emerald-500"
-                          : qualityScore >= 65
-                          ? "bg-amber-500"
-                          : "bg-rose-500"
-                      }`}
-                      style={{ width: `${qualityScore}%` }}
                     />
-                  </div>
+                  ) : (
+                    <div
+                      className="absolute inset-0"
+                      style={{
+                        backgroundImage:
+                          "linear-gradient(to right, rgba(51,65,85,0.22) 1px, transparent 1px), linear-gradient(to bottom, rgba(51,65,85,0.22) 1px, transparent 1px), radial-gradient(circle at top, #102030 0%, #06090E 75%)",
+                        backgroundSize: "48px 48px, 48px 48px, 100% 100%",
+                      }}
+                    >
+                      <div className="absolute inset-x-0 top-[73%] h-0.5 bg-emerald-500/30" />
+                    </div>
+                  )}
+
+                  <canvas
+                    ref={canvasRef}
+                    width={mode === "camera" ? videoDims.width : 960}
+                    height={mode === "camera" ? videoDims.height : 540}
+                    className="pointer-events-none absolute inset-0 h-full w-full object-contain"
+                  />
                 </div>
 
-                {hudPacket?.environment.openCvActive ? (
-                  <div className="rounded-xl border border-slate-700/70 bg-[#05070B]/80 px-3 py-1.5 text-[11px] text-slate-300 backdrop-blur-md">
-                    Light:{" "}
-                    <strong
-                      className={
-                        hudPacket.environment.lightingStatus === "good"
-                          ? "text-emerald-400"
-                          : "text-amber-400"
-                      }
-                    >
-                      {hudPacket.environment.lightingStatus.replace("_", " ")}
-                    </strong>
-                    {hudPacket.environment.lowLightEnhanced ? (
-                      <span className="ml-1 text-cyan-300">(Boosted)</span>
-                    ) : null}{" "}
-                    · Focus:{" "}
-                    <strong
-                      className={
-                        hudPacket.environment.sharpnessStatus === "sharp"
-                          ? "text-emerald-400"
-                          : "text-amber-400"
-                      }
-                    >
-                      {hudPacket.environment.sharpnessStatus}
-                    </strong>
+                {/* Camera Error Recovery Overlay */}
+                {mode === "camera" && effectivePhase === "error" ? (
+                  <div className="absolute inset-0 z-20 flex flex-col items-center justify-center bg-[#05070B]/95 p-6 text-center">
+                    <AlertTriangle className="h-10 w-10 text-amber-400" />
+                    <h3 className="mt-3 text-lg font-bold text-white">
+                      {errorCode === "permission_denied"
+                        ? "Camera Permission Needed"
+                        : "Camera Unavailable"}
+                    </h3>
+                    <p className="mt-1 max-w-md text-sm text-slate-300">
+                      {statusDetail}
+                    </p>
+                    <div className="mt-5 flex flex-wrap justify-center gap-3">
+                      <button
+                        type="button"
+                        onClick={() => updateSettings({ cameraConsentGranted: true })}
+                        className="rounded-xl border border-slate-700 bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800"
+                      >
+                        Retry Camera
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setMode("simulator")}
+                        className="rounded-xl bg-cyan-400 px-4 py-2 text-xs font-bold text-slate-950 hover:bg-cyan-300"
+                      >
+                        Switch to AI Pose Simulator
+                      </button>
+                    </div>
                   </div>
                 ) : null}
               </div>
 
-              {/* Bottom Real-Time Coaching Cue & Framing Guidance Banner */}
-              <div className="pointer-events-none absolute inset-x-4 bottom-4 flex flex-col items-center gap-2">
+              {/* Bottom Real-Time Coaching Cue & Framing Guidance Banner: docked below camera on mobile (<sm), floating overlay on sm+ */}
+              <div className="relative z-10 flex flex-col items-center gap-1.5 border-t border-slate-800/70 bg-[#05070B]/95 px-3 py-2.5 sm:pointer-events-none sm:absolute sm:inset-x-4 sm:bottom-4 sm:gap-2 sm:border-0 sm:bg-transparent sm:p-0">
                 {hudPacket?.framingGuidance &&
                 hudPacket.framingStatus !== "optimal" ? (
-                  <div className="rounded-xl border border-cyan-500/40 bg-cyan-950/90 px-4 py-1.5 text-center text-xs font-medium text-cyan-200 backdrop-blur-md">
+                  <div className="rounded-xl border border-cyan-500/40 bg-cyan-950/90 px-3 py-1 text-center text-[11px] font-medium text-cyan-200 backdrop-blur-md sm:px-4 sm:py-1.5 sm:text-xs">
                     {hudPacket.framingGuidance}
                   </div>
                 ) : null}
 
                 {hudSnapshot?.fatigueWarning ? (
-                  <div className="rounded-xl border border-amber-500/50 bg-amber-950/90 px-4 py-2 text-center text-xs font-medium text-amber-200 backdrop-blur-md">
+                  <div className="rounded-xl border border-amber-500/50 bg-amber-950/90 px-3 py-1.5 text-center text-[11px] font-medium text-amber-200 backdrop-blur-md sm:px-4 sm:py-2 sm:text-xs">
                     {hudSnapshot.fatigueWarning}
                   </div>
                 ) : null}
@@ -898,48 +938,20 @@ export function LiveCoachView() {
                 <div
                   role="status"
                   aria-live="polite"
-                  className={`rounded-2xl border px-5 py-2.5 text-center text-sm font-semibold shadow-xl backdrop-blur-md ${
+                  className={`max-w-full rounded-xl border px-4 py-2 text-center text-xs font-semibold shadow-xl backdrop-blur-md sm:rounded-2xl sm:px-5 sm:py-2.5 sm:text-sm ${
                     hudSnapshot?.isUncertain
                       ? "border-amber-500/50 bg-amber-950/90 text-amber-200"
-                      : hudSnapshot?.formEvaluation.hasRejectionFault
+                      : hudSnapshot?.formEvaluation.hasRejectionFault ||
+                        cueText.startsWith("Rep not counted")
                       ? "border-rose-500/50 bg-rose-950/90 text-rose-200"
+                      : cueText.startsWith("Rep ")
+                      ? "border-emerald-500/50 bg-emerald-950/90 text-emerald-200"
                       : "border-slate-700/80 bg-[#05070B]/90 text-slate-100"
                   }`}
                 >
                   {cueText}
                 </div>
               </div>
-
-              {/* Camera Error Recovery Overlay */}
-              {mode === "camera" && effectivePhase === "error" ? (
-                <div className="absolute inset-0 flex flex-col items-center justify-center bg-[#05070B]/95 p-6 text-center">
-                  <AlertTriangle className="h-10 w-10 text-amber-400" />
-                  <h3 className="mt-3 text-lg font-bold text-white">
-                    {errorCode === "permission_denied"
-                      ? "Camera Permission Needed"
-                      : "Camera Unavailable"}
-                  </h3>
-                  <p className="mt-1 max-w-md text-sm text-slate-300">
-                    {statusDetail}
-                  </p>
-                  <div className="mt-5 flex flex-wrap justify-center gap-3">
-                    <button
-                      type="button"
-                      onClick={() => updateSettings({ cameraConsentGranted: true })}
-                      className="rounded-xl border border-slate-700 bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800"
-                    >
-                      Retry Camera
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setMode("simulator")}
-                      className="rounded-xl bg-cyan-400 px-4 py-2 text-xs font-bold text-slate-950 hover:bg-cyan-300"
-                    >
-                      Switch to AI Pose Simulator
-                    </button>
-                  </div>
-                </div>
-              ) : null}
             </div>
           )}
 

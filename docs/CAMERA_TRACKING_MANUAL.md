@@ -58,5 +58,5 @@ This manual explains how to position your device camera, light your workout area
 | **"Tracking confidence low"** | Forearms/ankles cut off at frame edge, dark room, or severe motion blur | Step back into `/calibration` green checklist; turn on room lights; keep wrists & hips visible |
 | **Skeleton misaligned with video** | Browser window resized mid-stream or aspect mismatch | Reload/toggle camera once; `/track` locks `<canvas>` 1:1 to true video `videoWidth × videoHeight` |
 | **Category shows "Uncertain Variation"** | Camera is at a strict 90° side angle | Rotate mat or camera ~30–45° toward the lens |
-| **Reps not counting** | Stopping short of `95°` elbow depth, sagging hips (`<154°`), or skipping top lockout (`>=158°`) | Watch the live elbow angle arc & corrective HUD banner; hold top plank briefly (`~160 ms`) before rep 1 |
+| **Reps not counting** | Stopping before `118°` elbow depth (`124°` front view) & `<40°` relative ROM drop, severe hip sag (`<138°`), or skipping top lockout (`>=148°`) | Watch the live elbow angle arc & sticky corrective HUD banner; perform a full smooth push-up cycle in floor push-up stance |
 | **High latency / Low FPS** | Heavy background browser tabs or CPU fallback on older laptop | Switch model complexity to **Lite** in `/settings` (uses `pose_landmarker_lite.task`) |

@@ -59,13 +59,13 @@ function drawReferenceGhost(
   const lw = landmarks[POSE_LANDMARK.LEFT_WRIST];
   const rw = landmarks[POSE_LANDMARK.RIGHT_WRIST];
 
-  if (!ls || !rs || !la || !ra || !lw || !rw) return;
-  if (ls.visibility < 0.35 && rs.visibility < 0.35) return;
+  if (!ls || !rs || !lw || !rw) return;
+  if ((ls.visibility < 0.35 && rs.visibility < 0.35) || (lw.visibility < 0.35 && rw.visibility < 0.35)) {
+    return;
+  }
 
   const shoulderX = mapX((ls.x + rs.x) / 2, width, mirror);
   const shoulderY = mapY((ls.y + rs.y) / 2, height);
-  const ankleX = mapX((la.x + ra.x) / 2, width, mirror);
-  const ankleY = mapY((la.y + ra.y) / 2, height);
   const wristX = mapX((lw.x + rw.x) / 2, width, mirror);
   const wristY = mapY((lw.y + rw.y) / 2, height);
 
@@ -76,8 +76,7 @@ function drawReferenceGhost(
       ? wristY - Math.max(armLength * 0.28, 18)
       : shoulderY;
 
-  const idealHipX = (shoulderX + ankleX) / 2;
-  const idealHipY = (targetShoulderY + ankleY) / 2;
+  const hasAnkles = Boolean(la && ra && (la.visibility >= 0.35 || ra.visibility >= 0.35));
 
   ctx.save();
   ctx.strokeStyle = "rgba(56, 189, 248, 0.45)";
@@ -85,12 +84,37 @@ function drawReferenceGhost(
   ctx.lineWidth = 4;
   ctx.setLineDash([8, 6]);
 
-  // Ideal straight plank spine line
-  ctx.beginPath();
-  ctx.moveTo(shoulderX, targetShoulderY);
-  ctx.lineTo(idealHipX, idealHipY);
-  ctx.lineTo(ankleX, ankleY);
-  ctx.stroke();
+  if (hasAnkles && la && ra) {
+    const ankleX = mapX((la.x + ra.x) / 2, width, mirror);
+    const ankleY = mapY((la.y + ra.y) / 2, height);
+    const idealHipX = (shoulderX + ankleX) / 2;
+    const idealHipY = (targetShoulderY + ankleY) / 2;
+
+    // Ideal straight plank spine line when ankles are visible (side / 45-degree view)
+    ctx.beginPath();
+    ctx.moveTo(shoulderX, targetShoulderY);
+    ctx.lineTo(idealHipX, idealHipY);
+    ctx.lineTo(ankleX, ankleY);
+    ctx.stroke();
+
+    for (const pt of [
+      { x: idealHipX, y: idealHipY },
+      { x: ankleX, y: ankleY },
+    ]) {
+      ctx.beginPath();
+      ctx.arc(pt.x, pt.y, 6, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  } else {
+    // Front-facing view hides ankles behind hips; show shoulder-span alignment target line
+    const lsX = mapX(ls.x, width, mirror);
+    const rsX = mapX(rs.x, width, mirror);
+    const halfSpan = Math.max(Math.abs(lsX - rsX) * 0.55, 42);
+    ctx.beginPath();
+    ctx.moveTo(shoulderX - halfSpan, targetShoulderY);
+    ctx.lineTo(shoulderX + halfSpan, targetShoulderY);
+    ctx.stroke();
+  }
 
   // Reference target chest line at bottom phase
   if (repPhase === "DESCENDING" || repPhase === "BOTTOM_POSITION") {
@@ -101,15 +125,9 @@ function drawReferenceGhost(
     ctx.stroke();
   }
 
-  for (const pt of [
-    { x: shoulderX, y: targetShoulderY, label: "TARGET" },
-    { x: idealHipX, y: idealHipY, label: "" },
-    { x: ankleX, y: ankleY, label: "" },
-  ]) {
-    ctx.beginPath();
-    ctx.arc(pt.x, pt.y, 6, 0, Math.PI * 2);
-    ctx.fill();
-  }
+  ctx.beginPath();
+  ctx.arc(shoulderX, targetShoulderY, 6, 0, Math.PI * 2);
+  ctx.fill();
   ctx.restore();
 }
 

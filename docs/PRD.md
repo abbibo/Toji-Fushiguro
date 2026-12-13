@@ -410,11 +410,11 @@ export interface TrackingFramePacket {
 
 | Rule Key | Measured Metric | Standard Threshold | Tolerance / Hysteresis | Corrective Feedback | Severity |
 |---|---|---|---|---|---|
-| `hip_sag` | `shoulder–hip–ankle` (or knee) angle below plank | `>= 160°` (warn `< 164°`, reject `< 154°`) | `±3°` hysteresis, `250 ms` sustain | "Keep your hips aligned with your shoulders." | Reject if `<154°` |
-| `hip_pike` | Elevated hips (non-Pike variations) | `<= 198°` (warn `> 194°`, reject `> 208°`) | `±3°` hysteresis | "Maintain a straight body position." | Reject if `>208°` |
-| `chest_depth` | Bottom `activeElbowAngleDeg` | `<= 95°` (ideal `<= 85°`) | Evaluated at rep bottom inflection | "Lower your chest further." | Reject |
-| `top_lockout` | Top `activeElbowAngleDeg` | `>= 160°` (ideal `>= 168°`) | Held `>= 100 ms` | "Extend your arms fully at the top." | Reject |
-| `elbow_flare` | `hip–shoulder–elbow` abduction angle | `<= 65°` (Narrow/Diamond `<= 42°`, Wide `<= 78°`) | `±4°` | "Your elbows are flaring too much." | Warning / Quality penalty |
+| `hip_sag` | `shoulder–hip–ankle` (or knee) angle below plank | `>= 152°` (`warnPlankAlignmentDeg: 152–155°`), reject `< 138°` (`136°–138°` across variations, `58°` Pike) | Tolerance hysteresis, `250 ms` sustain | "Keep your hips aligned with your shoulders." | Reject if `<138°` |
+| `hip_pike` | Elevated hips (non-Pike variations) | `<= 198°` (warn `> 194°`, reject `> 208°`) | `±3°` hysteresis | "Maintain a straight body position." | Warning / Reject if `>208°` |
+| `chest_depth` | Bottom `activeElbowAngleDeg` & relative ROM drop | `<= 118°–122°` (`+6°` front-view tolerance up to `124°`), or `>= 40°` flexion drop + `>= 0.36` chest drop (`<= 128°`) | Perspective & speed tolerant bottom check | "Lower chest slightly further." | Reject shallow half-reps (`>= 22°` drop & `< 140°`) |
+| `top_lockout` | Top `activeElbowAngleDeg` | `>= 146°–148°` | Smooth top extension tolerance | "Extend arms more fully at the top." | Reject |
+| `elbow_flare` | `hip–shoulder–elbow` abduction angle | `<= 64°–86°` by variation (`maxShoulderFlareDeg`) | `±4°` | "Your elbows are flaring too much." | Warning / Quality penalty |
 | `wrist_alignment` | Horizontal wrist vs shoulder drift | `<= 0.14` torso-normalized units (Standard/Narrow) | Evaluated in start/bottom | "Keep your wrists aligned beneath your shoulders." | Warning / Quality penalty |
 
 ---
@@ -424,16 +424,16 @@ export interface TrackingFramePacket {
 ```mermaid
 stateDiagram-v2
     [*] --> STANDBY
-    STANDBY --> STARTING_POSITION: Plank posture stable >= 300ms & lockout >= 158°
-    STARTING_POSITION --> DESCENDING: Elbow flexion drops < 148° (downward velocity)
-    DESCENDING --> BOTTOM_POSITION: Elbow <= categoryBottomMax (e.g. 95°) or inflection reached
-    DESCENDING --> STARTING_POSITION: Aborted before depth -> Reject ("Insufficient depth")
+    STANDBY --> STARTING_POSITION: Horizontal/semi-horizontal push-up stance & lockout >= 148°
+    STARTING_POSITION --> DESCENDING: Elbow flexion drops < 137°–138° (downward velocity)
+    DESCENDING --> BOTTOM_POSITION: Elbow <= 118°–122° (+6° front tolerance) or relative ROM >= 40° (<= 128°)
+    DESCENDING --> STARTING_POSITION: Meaningful half-rep (>= 22° drop & < 140°) aborted -> Reject ("Insufficient depth"); tiny wobbles ignored
     BOTTOM_POSITION --> ASCENDING: Elbow increases +6° from minBottomAngle
-    ASCENDING --> LOCKOUT_CHECK: Elbow >= 158°
-    LOCKOUT_CHECK --> VALID_REP: Hold >= 80ms & no rejection-grade form error
-    LOCKOUT_CHECK --> REJECTED_REP: Rejection error (hip sag / shallow / incomplete lockout)
-    VALID_REP --> STARTING_POSITION: Ready for next rep
-    REJECTED_REP --> STARTING_POSITION: Show rejection reason + fix tip
+    ASCENDING --> LOCKOUT_CHECK: Elbow >= 146°–148°
+    LOCKOUT_CHECK --> VALID_REP: Quality >= 45 (severe floor 40%) & no severe form collapse
+    LOCKOUT_CHECK --> REJECTED_REP: Rejection error (severe hip sag / shallow half-rep / incomplete lockout)
+    VALID_REP --> STARTING_POSITION: Sticky 2.6s confirmation banner
+    REJECTED_REP --> STARTING_POSITION: Sticky 2.8s rejection reason + fix tip
     STANDBY --> UNCERTAIN_TRACKING: Confidence < threshold or occlusion > 350ms
     STARTING_POSITION --> UNCERTAIN_TRACKING: Tracking lost
     DESCENDING --> UNCERTAIN_TRACKING: Tracking lost
@@ -448,7 +448,7 @@ stateDiagram-v2
 
 - **Per-Rep Form Quality Score ($Q_{\text{rep}} \in [0, 100]$):**
   - Base `100` minus weighted penalties: depth shortfall (`0–30`), plank alignment deviation (`0–25`), lockout shortfall (`0–20`), elbow flare (`0–15`), wrist drift (`0–10`).
-  - Only reps passing validation (`valid === true`, `Q_rep >= 60`) count toward official totals and XP.
+  - Only reps passing validation (`valid === true`, `Q_rep >= 45`, severe form floor `40%`) count toward official totals and XP.
 - **XP Per Verified Rep:**
   $$\text{XP}_{\text{rep}} = \text{round}\left(10 \times M_{\text{category}} \times \left(0.65 + 0.55 \times \frac{Q_{\text{rep}}}{100}\right)\right)$$
   where $M_{\text{category}} \in [0.70, 1.85]$ is the category difficulty multiplier.
@@ -466,7 +466,7 @@ stateDiagram-v2
   8. **Elite:** `45,000 – 74,999`
   9. **Legend:** `75,000+`
 - **Anti-Farming Safeguards:**
-  - Minimum physical rep duration (`>= 550 ms` for non-explosive, `>= 380 ms` for explosive).
+  - Minimum physical rep duration (`>= 280–360 ms` across supported variations).
   - Unverified / low-confidence frames pause state machine (`UNCERTAIN_TRACKING`).
   - Daily diminishing XP cap after `250` verified reps/day (`50%` XP beyond 250, `10%` beyond 500) while still recording true reps in history.
   - Leaderboard entries carry a `verifiedConfidenceAvg` audit metric.
