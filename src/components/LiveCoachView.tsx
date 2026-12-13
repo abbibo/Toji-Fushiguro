@@ -1,0 +1,972 @@
+"use client";
+
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import Link from "next/link";
+import { useRouter, useSearchParams } from "next/navigation";
+import {
+  Activity,
+  AlertTriangle,
+  ArrowLeft,
+  Camera,
+  CheckCircle2,
+  Eye,
+  Flag,
+  Pause,
+  Play,
+  RefreshCw,
+  ShieldCheck,
+  Sparkles,
+  Volume2,
+  VolumeX,
+  XCircle,
+} from "lucide-react";
+import { useApp } from "./AppProvider";
+import {
+  CATEGORY_BY_SLUG,
+  getCategorySpec,
+  PushUpCategorySlug,
+} from "@/lib/pushup/categories";
+import {
+  calculateRepXp,
+  RepRecordDTO,
+  WorkoutSessionDTO,
+} from "@/lib/pushup/gamification";
+import {
+  PushUpRepStateMachine,
+  RepEngineSnapshot,
+} from "@/lib/pushup/repStateMachine";
+import {
+  CameraControllerCallbacks,
+  CameraErrorCode,
+  CameraTrackingController,
+  listVideoDevices,
+  VideoDeviceOption,
+} from "@/lib/vision/cameraController";
+import { renderPoseOverlay } from "@/lib/vision/overlayRenderer";
+import {
+  generateSyntheticPoseFrame,
+  SimulationPreset,
+} from "@/lib/vision/poseSimulator";
+import { PoseTrackContinuityManager } from "@/lib/vision/trackingEngine";
+import {
+  DEFAULT_TRACKING_CONFIG,
+  DelegateMode,
+  TrackingFramePacket,
+} from "@/lib/vision/types";
+
+const SIM_PRESET_OPTIONS: Array<{ id: SimulationPreset; label: string }> = [
+  { id: "standard_clean", label: "Standard (Clean)" },
+  { id: "wide_clean", label: "Wide (Clean)" },
+  { id: "close_clean", label: "Close-Grip (Clean)" },
+  { id: "diamond_clean", label: "Diamond (Clean)" },
+  { id: "incline_clean", label: "Incline (Clean)" },
+  { id: "decline_clean", label: "Decline (Clean)" },
+  { id: "knee_clean", label: "Knee (Clean)" },
+  { id: "archer_clean", label: "Archer (Clean)" },
+  { id: "pike_clean", label: "Pike (Clean)" },
+  { id: "explosive_clean", label: "Explosive (Clean)" },
+  { id: "fault_hip_sag", label: "Fault: Hip Sag" },
+  { id: "fault_shallow", label: "Fault: Shallow Depth" },
+  { id: "fault_no_lockout", label: "Fault: Incomplete Lockout" },
+  { id: "fault_occlusion", label: "Fault: Occlusion / Low Confidence" },
+];
+
+export function LiveCoachView() {
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  const targetRepsParam = Number(searchParams.get("targetReps") ?? 0);
+  const { settings, updateSettings, addWorkoutSession } = useApp();
+
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const controllerRef = useRef<CameraTrackingController | null>(null);
+  const repEngineRef = useRef<PushUpRepStateMachine>(new PushUpRepStateMachine());
+  const simManagerRef = useRef<PoseTrackContinuityManager>(
+    new PoseTrackContinuityManager(DEFAULT_TRACKING_CONFIG)
+  );
+  const recordedRepsRef = useRef<RepRecordDTO[]>([]);
+  const lastRepIdRef = useRef<string | null>(null);
+  const lastAudioCueAtRef = useRef<number>(0);
+  const lastHudSyncAtRef = useRef<number>(0);
+  const sessionStartedAtRef = useRef<string>("");
+
+  useEffect(() => {
+    if (!sessionStartedAtRef.current) {
+      sessionStartedAtRef.current = new Date().toISOString();
+    }
+  }, []);
+
+  const [mode, setMode] = useState<"camera" | "simulator">("camera");
+  const [simPreset, setSimPreset] = useState<SimulationPreset>("standard_clean");
+  const [simPlaying, setSimPlaying] = useState(true);
+  const [devices, setDevices] = useState<VideoDeviceOption[]>([]);
+  const [enginePhase, setEnginePhase] = useState<
+    "idle" | "requesting_camera" | "loading_models" | "active" | "paused" | "error"
+  >("idle");
+  const [statusDetail, setStatusDetail] = useState("Ready to initialize camera");
+  const [errorCode, setErrorCode] = useState<CameraErrorCode | undefined>(undefined);
+  const [delegateMode, setDelegateMode] = useState<DelegateMode>("CPU");
+  const [openCvActive, setOpenCvActive] = useState(false);
+
+  const [hudPacket, setHudPacket] = useState<TrackingFramePacket | null>(null);
+  const [hudSnapshot, setHudSnapshot] = useState<RepEngineSnapshot | null>(null);
+  const [repLog, setRepLog] = useState<RepRecordDTO[]>([]);
+  const [savingSession, setSavingSession] = useState(false);
+
+  const speakOrChime = useCallback(
+    (text: string, isPositive: boolean) => {
+      const now = performance.now();
+      if (!isPositive && now - lastAudioCueAtRef.current < 2400) return;
+      lastAudioCueAtRef.current = now;
+
+      if (settings.audioCoaching && typeof window !== "undefined") {
+        try {
+          const AudioCtx =
+            window.AudioContext ||
+            (window as unknown as { webkitAudioContext?: typeof AudioContext })
+              .webkitAudioContext;
+          if (AudioCtx) {
+            const ctx = new AudioCtx();
+            const osc = ctx.createOscillator();
+            const gain = ctx.createGain();
+            osc.type = "sine";
+            osc.frequency.value = isPositive ? 880 : 310;
+            gain.gain.setValueAtTime(0.08, ctx.currentTime);
+            gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.14);
+            osc.connect(gain);
+            gain.connect(ctx.destination);
+            osc.start();
+            osc.stop(ctx.currentTime + 0.15);
+            window.setTimeout(() => void ctx.close(), 250);
+          }
+        } catch {
+          // Audio blocked by browser policy
+        }
+      }
+
+      if (
+        settings.voiceCoaching &&
+        typeof window !== "undefined" &&
+        "speechSynthesis" in window
+      ) {
+        try {
+          window.speechSynthesis.cancel();
+          const utter = new SpeechSynthesisUtterance(text);
+          utter.rate = 1.05;
+          window.speechSynthesis.speak(utter);
+        } catch {
+          // Speech unavailable
+        }
+      }
+    },
+    [settings.audioCoaching, settings.voiceCoaching]
+  );
+
+  const handlePacket = useCallback(
+    (packet: TrackingFramePacket) => {
+      const snapshot = repEngineRef.current.processFrame(packet);
+
+      const canvas = canvasRef.current;
+      if (canvas) {
+        const ctx = canvas.getContext("2d");
+        if (ctx) {
+          const spec = getCategorySpec(snapshot.activeCategory);
+          renderPoseOverlay(ctx, canvas.width, canvas.height, packet, {
+            mirror: mode === "camera" ? settings.mirrorVideo : false,
+            showReferenceGhost: settings.showReferenceGhost,
+            showAngles: settings.showElbowAngles,
+            targetBottomAngleDeg: spec.rules.bottomMaxElbowAngleDeg,
+            repPhase: snapshot.phase,
+            jointHealth: snapshot.formEvaluation.jointHealth,
+            formQualityScore: snapshot.formEvaluation.qualityScore,
+          });
+        }
+      }
+
+      let repTransitioned = false;
+      if (
+        snapshot.lastRepEvent &&
+        snapshot.lastRepEvent.id !== lastRepIdRef.current
+      ) {
+        repTransitioned = true;
+        const evt = snapshot.lastRepEvent;
+        lastRepIdRef.current = evt.id;
+
+        const dto: RepRecordDTO = {
+          id: evt.id,
+          repNumber: evt.repIndex,
+          category: evt.category,
+          isValid: evt.isValid,
+          rejectionReason: evt.rejectionReason,
+          correctiveTip: evt.correctiveTip,
+          formQualityScore: evt.formQualityScore,
+          minElbowAngleDeg: evt.minElbowAngleDeg,
+          avgPlankAngleDeg: evt.avgPlankAngleDeg,
+          classificationConfidence: evt.classificationConfidence,
+          durationMs: evt.durationMs,
+        };
+        recordedRepsRef.current = [dto, ...recordedRepsRef.current];
+        setRepLog(recordedRepsRef.current);
+
+        if (evt.isValid) {
+          speakOrChime(`Rep ${snapshot.verifiedCount}`, true);
+        } else if (evt.correctiveTip) {
+          speakOrChime(evt.correctiveTip, false);
+        }
+      } else if (
+        snapshot.formEvaluation.primaryCue &&
+        snapshot.phase === "DESCENDING"
+      ) {
+        speakOrChime(snapshot.formEvaluation.primaryCue, false);
+      }
+
+      const now = performance.now();
+      if (repTransitioned || now - lastHudSyncAtRef.current >= 80) {
+        lastHudSyncAtRef.current = now;
+        setHudPacket(packet);
+        setHudSnapshot(snapshot);
+      }
+    },
+    [
+      mode,
+      settings.mirrorVideo,
+      settings.showElbowAngles,
+      settings.showReferenceGhost,
+      speakOrChime,
+    ]
+  );
+
+  // Live Camera + Web Worker Lifecycle (strictly cleaned up on unmount / Next <Activity>)
+  useEffect(() => {
+    if (mode !== "camera" || !settings.cameraConsentGranted) {
+      controllerRef.current?.dispose();
+      controllerRef.current = null;
+      return;
+    }
+
+    const videoEl = videoRef.current;
+    if (!videoEl) return;
+
+    const callbacks: CameraControllerCallbacks = {
+      onStatusChange: (st) => {
+        setEnginePhase(st.phase);
+        setStatusDetail(st.detail);
+        setErrorCode(st.errorCode);
+        if (st.delegate) setDelegateMode(st.delegate);
+        if (typeof st.openCvActive === "boolean") setOpenCvActive(st.openCvActive);
+      },
+      onPacket: handlePacket,
+    };
+
+    const controller = new CameraTrackingController(callbacks, {
+      preferredDelegate: settings.preferredDelegate,
+      modelComplexity: settings.modelComplexity,
+      enableOpenCvDiagnostics: settings.enableOpenCvDiagnostics,
+      mirrorVideo: settings.mirrorVideo,
+    });
+    controllerRef.current = controller;
+
+    void controller
+      .start(videoEl, settings.selectedCameraId || undefined)
+      .then(() => listVideoDevices().then(setDevices));
+
+    return () => {
+      controller.dispose();
+      controllerRef.current = null;
+    };
+  }, [
+    mode,
+    settings.cameraConsentGranted,
+    settings.enableOpenCvDiagnostics,
+    settings.mirrorVideo,
+    settings.modelComplexity,
+    settings.preferredDelegate,
+    settings.selectedCameraId,
+    handlePacket,
+  ]);
+
+  // Deterministic AI Simulator Loop (executes the unified tracking & rep pipeline)
+  useEffect(() => {
+    if (mode !== "simulator") return;
+
+    let rafId = 0;
+    const simStart = performance.now();
+    let frameSeq = 0;
+    let lastStep = simStart;
+
+    const loop = (now: number) => {
+      if (simPlaying && now - lastStep >= 33) {
+        lastStep = now;
+        const elapsed = now - simStart;
+        const cycleDurationMs = simPreset === "explosive_clean" ? 1350 : 2100;
+        const cycleProgress = (elapsed % cycleDurationMs) / cycleDurationMs;
+        const rawPose = generateSyntheticPoseFrame(simPreset, cycleProgress, elapsed);
+
+        const packet = simManagerRef.current.processDetection({
+          frameId: ++frameSeq,
+          timestampMs: now,
+          poses2D: [rawPose],
+          posesWorld: [rawPose],
+          environment: {
+            meanLuminance: 136,
+            contrastStdDev: 48,
+            blurVariance: 165,
+            cameraMotionScore: 1.2,
+            lightingStatus: "good",
+            sharpnessStatus: "sharp",
+            openCvActive: true,
+          },
+          fps: 30,
+          inferenceLatencyMs: 9.4,
+          openCvLatencyMs: 2.1,
+          delegate: "SIMULATOR",
+          processingWidth: 640,
+          processingHeight: 360,
+        });
+
+        handlePacket(packet);
+      }
+      rafId = requestAnimationFrame(loop);
+    };
+
+    rafId = requestAnimationFrame(loop);
+    return () => cancelAnimationFrame(rafId);
+  }, [mode, simPreset, simPlaying, handlePacket]);
+
+  const handleResetSet = () => {
+    repEngineRef.current.reset();
+    simManagerRef.current.reset();
+    controllerRef.current?.resetTracking();
+    recordedRepsRef.current = [];
+    lastRepIdRef.current = null;
+    setRepLog([]);
+    setHudSnapshot(null);
+  };
+
+  const handleFinishSession = async () => {
+    setSavingSession(true);
+    const reps = [...recordedRepsRef.current].reverse();
+    const verifiedList = reps.filter((r) => r.isValid);
+    const rejectedCount = reps.length - verifiedList.length;
+
+    const categoryBreakdown: Partial<Record<PushUpCategorySlug, number>> = {};
+    let xpEarned = 0;
+    verifiedList.forEach((rep, idx) => {
+      categoryBreakdown[rep.category] = (categoryBreakdown[rep.category] ?? 0) + 1;
+      xpEarned += calculateRepXp(rep.category, rep.formQualityScore, idx);
+    });
+
+    const primaryCategory =
+      (Object.entries(categoryBreakdown).sort((a, b) => b[1] - a[1])[0]?.[0] as
+        | PushUpCategorySlug
+        | undefined) ??
+      hudSnapshot?.activeCategory ??
+      "standard";
+
+    const avgFormQuality =
+      verifiedList.length > 0
+        ? Math.round(
+            verifiedList.reduce((sum, r) => sum + r.formQualityScore, 0) /
+              verifiedList.length
+          )
+        : 0;
+
+    const sessionId = `session-${Date.now()}`;
+    const session: WorkoutSessionDTO = {
+      id: sessionId,
+      startedAt: sessionStartedAtRef.current || new Date().toISOString(),
+      endedAt: new Date().toISOString(),
+      verifiedReps: verifiedList.length,
+      rejectedReps: rejectedCount,
+      avgFormQuality,
+      xpEarned,
+      primaryCategory,
+      categoryBreakdown,
+      reps,
+      source: mode,
+    };
+
+    await addWorkoutSession(session);
+    controllerRef.current?.dispose();
+    router.push(`/summary/${sessionId}`);
+  };
+
+  const activeSpec = hudSnapshot
+    ? CATEGORY_BY_SLUG[hudSnapshot.activeCategory]
+    : CATEGORY_BY_SLUG.standard;
+
+  const effectiveDelegate: DelegateMode =
+    mode === "simulator" ? "SIMULATOR" : delegateMode;
+  const effectiveOpenCv = mode === "simulator" ? true : openCvActive;
+  const effectivePhase = mode === "simulator" ? "active" : enginePhase;
+  const effectiveStatus =
+    mode === "simulator" ? `AI Simulator running: ${simPreset}` : statusDetail;
+
+  const verifiedReps = hudSnapshot?.verifiedCount ?? 0;
+  const rejectedReps = hudSnapshot?.rejectedCount ?? 0;
+  const qualityScore = hudSnapshot?.formEvaluation.qualityScore ?? 100;
+  const cueText = hudSnapshot?.statusBanner ?? effectiveStatus;
+
+  return (
+    <div className="flex min-h-screen flex-col bg-[#05070B] text-slate-100">
+      {/* Compact Distraction-Free Header */}
+      <header className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/80 bg-[#080B11]/95 px-4 py-3 backdrop-blur-md">
+        <div className="flex items-center gap-3">
+          <Link
+            href="/"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-300 hover:bg-slate-800 hover:text-white"
+          >
+            <ArrowLeft className="h-3.5 w-3.5" /> Dashboard
+          </Link>
+          <div>
+            <h1 className="text-sm font-bold text-white">
+              Live AI Push-Up Coach
+            </h1>
+            <p className="text-[11px] text-slate-400">
+              {effectiveDelegate} ·{" "}
+              {effectiveOpenCv ? "OpenCV Active" : "MediaPipe Active"} ·{" "}
+              {hudPacket
+                ? `${hudPacket.telemetry.fps} FPS (${hudPacket.telemetry.inferenceLatencyMs} ms)`
+                : effectiveStatus}
+            </p>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex rounded-lg border border-slate-800 bg-[#0D1219] p-0.5 text-xs">
+            <button
+              type="button"
+              onClick={() => {
+                handleResetSet();
+                setMode("camera");
+              }}
+              className={`rounded-md px-2.5 py-1 font-medium transition ${
+                mode === "camera"
+                  ? "bg-emerald-500 text-slate-950"
+                  : "text-slate-400 hover:text-white"
+              }`}
+            >
+              Live Camera
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                handleResetSet();
+                setMode("simulator");
+              }}
+              className={`rounded-md px-2.5 py-1 font-medium transition ${
+                mode === "simulator"
+                  ? "bg-cyan-400 text-slate-950"
+                  : "text-slate-400 hover:text-white"
+              }`}
+            >
+              AI Pose Simulator
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={() =>
+              updateSettings({ showReferenceGhost: !settings.showReferenceGhost })
+            }
+            className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium ${
+              settings.showReferenceGhost
+                ? "border-cyan-500/40 bg-cyan-500/10 text-cyan-300"
+                : "border-slate-800 bg-slate-900 text-slate-400"
+            }`}
+          >
+            <Eye className="h-3.5 w-3.5" /> Ghost
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              updateSettings({ audioCoaching: !settings.audioCoaching })
+            }
+            className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium ${
+              settings.audioCoaching
+                ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+                : "border-slate-800 bg-slate-900 text-slate-400"
+            }`}
+            aria-label="Toggle audio feedback"
+          >
+            {settings.audioCoaching ? (
+              <Volume2 className="h-3.5 w-3.5" />
+            ) : (
+              <VolumeX className="h-3.5 w-3.5" />
+            )}
+            Audio
+          </button>
+
+          <button
+            type="button"
+            onClick={handleResetSet}
+            className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-slate-300 hover:bg-slate-800"
+          >
+            <RefreshCw className="h-3.5 w-3.5" /> Reset
+          </button>
+
+          <button
+            type="button"
+            disabled={savingSession}
+            onClick={() => void handleFinishSession()}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3.5 py-1.5 text-xs font-bold text-slate-950 hover:bg-emerald-400 disabled:opacity-60"
+          >
+            <Flag className="h-3.5 w-3.5" />
+            {savingSession ? "Saving..." : "Finish Workout"}
+          </button>
+        </div>
+      </header>
+
+      {/* Main Viewport Layout */}
+      <div className="mx-auto grid w-full max-w-[1440px] flex-1 gap-4 p-4 lg:grid-cols-[1fr_340px]">
+        <section className="relative flex min-h-[460px] flex-col overflow-hidden rounded-2xl border border-slate-800 bg-[#080C12] shadow-2xl">
+          {mode === "camera" && !settings.cameraConsentGranted ? (
+            <div className="flex flex-1 flex-col items-center justify-center p-8 text-center">
+              <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-emerald-500/15 text-emerald-400">
+                <ShieldCheck className="h-8 w-8" />
+              </div>
+              <h2 className="mt-4 text-xl font-bold text-white">
+                On-Device AI Camera Permission & Privacy Pledge
+              </h2>
+              <p className="mt-2 max-w-lg text-sm text-slate-300">
+                Your camera feed is analyzed strictly in browser memory inside a dedicated Web Worker using MediaPipe Pose Landmarker & OpenCV.js. Video frames are never recorded, stored, or uploaded.
+              </p>
+              <p className="mt-2 max-w-lg text-xs text-slate-400">
+                Note: Per MediaPipe Tasks SDK terms, non-video API utilization/performance metrics may be collected by the MediaPipe runtime library.
+              </p>
+              <div className="mt-6 flex flex-wrap justify-center gap-3">
+                <button
+                  type="button"
+                  onClick={() =>
+                    updateSettings({
+                      cameraConsentGranted: true,
+                      mediaPipeTelemetryConsent: true,
+                    })
+                  }
+                  className="inline-flex items-center gap-2 rounded-xl bg-emerald-500 px-5 py-3 text-sm font-bold text-slate-950 hover:bg-emerald-400"
+                >
+                  <Camera className="h-4 w-4" />
+                  Allow Camera & Start AI Coach
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMode("simulator")}
+                  className="inline-flex items-center gap-2 rounded-xl border border-slate-700 bg-slate-900 px-5 py-3 text-sm font-semibold text-cyan-300 hover:bg-slate-800"
+                >
+                  <Sparkles className="h-4 w-4" />
+                  Launch AI Pose Simulator (No Camera)
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="relative aspect-video w-full flex-1 bg-[#070B11]">
+              {mode === "camera" ? (
+                <video
+                  ref={videoRef}
+                  playsInline
+                  muted
+                  className={`h-full w-full object-cover ${
+                    settings.mirrorVideo ? "-scale-x-100" : ""
+                  }`}
+                />
+              ) : (
+                <div
+                  className="absolute inset-0"
+                  style={{
+                    backgroundImage:
+                      "linear-gradient(to right, rgba(51,65,85,0.22) 1px, transparent 1px), linear-gradient(to bottom, rgba(51,65,85,0.22) 1px, transparent 1px), radial-gradient(circle at top, #102030 0%, #06090E 75%)",
+                    backgroundSize: "48px 48px, 48px 48px, 100% 100%",
+                  }}
+                >
+                  <div className="absolute inset-x-0 top-[73%] h-0.5 bg-emerald-500/30" />
+                </div>
+              )}
+
+              <canvas
+                ref={canvasRef}
+                width={960}
+                height={540}
+                className="pointer-events-none absolute inset-0 h-full w-full object-cover"
+              />
+
+              {/* Top-Left Giant Rep Counter & Category Classification */}
+              <div className="pointer-events-none absolute left-4 top-4 flex flex-wrap items-start gap-3">
+                <div className="rounded-2xl border border-slate-700/80 bg-[#05070B]/85 px-5 py-3 backdrop-blur-md">
+                  <p className="text-[11px] font-semibold uppercase tracking-widest text-slate-400">
+                    Verified Reps
+                    {targetRepsParam > 0 ? ` / ${targetRepsParam}` : ""}
+                  </p>
+                  <div className="flex items-baseline gap-3">
+                    <span
+                      data-testid="live-rep-count"
+                      className="text-5xl font-black tracking-tight text-emerald-400 tabular-nums sm:text-6xl"
+                    >
+                      {verifiedReps}
+                    </span>
+                    {rejectedReps > 0 ? (
+                      <span
+                        data-testid="live-rejected-count"
+                        className="rounded-md bg-rose-500/20 px-2 py-0.5 text-xs font-bold text-rose-300 tabular-nums"
+                      >
+                        {rejectedReps} invalid
+                      </span>
+                    ) : null}
+                  </div>
+                </div>
+
+                <div className="rounded-2xl border border-slate-700/80 bg-[#05070B]/85 px-4 py-3 backdrop-blur-md">
+                  <p className="text-[11px] font-semibold uppercase tracking-widest text-slate-400">
+                    Auto-Detected Variation
+                  </p>
+                  <div className="mt-1 flex items-center gap-2">
+                    {hudSnapshot?.isUncertain ? (
+                      <span className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500/20 px-2.5 py-1 text-sm font-bold text-amber-300">
+                        <AlertTriangle className="h-4 w-4" />
+                        Uncertain Variation
+                      </span>
+                    ) : (
+                      <span
+                        data-testid="live-category-name"
+                        className="text-lg font-bold text-white"
+                      >
+                        {activeSpec.name}
+                      </span>
+                    )}
+                    <span className="rounded-md bg-slate-800 px-2 py-0.5 text-xs font-mono text-cyan-300 tabular-nums">
+                      {Math.round((hudSnapshot?.classification.confidence ?? 0) * 100)}%
+                    </span>
+                  </div>
+                  <p className="mt-1 text-[11px] text-slate-400">
+                    Phase:{" "}
+                    <span className="font-mono font-semibold text-slate-200">
+                      {hudSnapshot?.phase ?? "STANDBY"}
+                    </span>
+                  </p>
+                </div>
+              </div>
+
+              {/* Top-Right Form Quality & Environment Badge */}
+              <div className="pointer-events-none absolute right-4 top-4 flex flex-col items-end gap-2">
+                <div className="w-48 rounded-2xl border border-slate-700/80 bg-[#05070B]/85 p-3 backdrop-blur-md">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-semibold text-slate-300">Form Quality</span>
+                    <span
+                      className={`font-bold tabular-nums ${
+                        qualityScore >= 85
+                          ? "text-emerald-400"
+                          : qualityScore >= 65
+                          ? "text-amber-400"
+                          : "text-rose-400"
+                      }`}
+                    >
+                      {qualityScore}%
+                    </span>
+                  </div>
+                  <div className="mt-1.5 h-2 w-full overflow-hidden rounded-full bg-slate-800">
+                    <div
+                      className={`h-full transition-all duration-150 ${
+                        qualityScore >= 85
+                          ? "bg-emerald-500"
+                          : qualityScore >= 65
+                          ? "bg-amber-500"
+                          : "bg-rose-500"
+                      }`}
+                      style={{ width: `${qualityScore}%` }}
+                    />
+                  </div>
+                </div>
+
+                {hudPacket?.environment.openCvActive ? (
+                  <div className="rounded-xl border border-slate-700/70 bg-[#05070B]/80 px-3 py-1.5 text-[11px] text-slate-300 backdrop-blur-md">
+                    Light:{" "}
+                    <strong
+                      className={
+                        hudPacket.environment.lightingStatus === "good"
+                          ? "text-emerald-400"
+                          : "text-amber-400"
+                      }
+                    >
+                      {hudPacket.environment.lightingStatus.replace("_", " ")}
+                    </strong>{" "}
+                    · Focus:{" "}
+                    <strong
+                      className={
+                        hudPacket.environment.sharpnessStatus === "sharp"
+                          ? "text-emerald-400"
+                          : "text-amber-400"
+                      }
+                    >
+                      {hudPacket.environment.sharpnessStatus}
+                    </strong>
+                  </div>
+                ) : null}
+              </div>
+
+              {/* Bottom Real-Time Coaching Cue Banner */}
+              <div className="pointer-events-none absolute inset-x-4 bottom-4 flex flex-col items-center gap-2">
+                {hudSnapshot?.fatigueWarning ? (
+                  <div className="rounded-xl border border-amber-500/50 bg-amber-950/90 px-4 py-2 text-center text-xs font-medium text-amber-200 backdrop-blur-md">
+                    {hudSnapshot.fatigueWarning}
+                  </div>
+                ) : null}
+
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className={`rounded-2xl border px-5 py-2.5 text-center text-sm font-semibold shadow-xl backdrop-blur-md ${
+                    hudSnapshot?.isUncertain
+                      ? "border-amber-500/50 bg-amber-950/90 text-amber-200"
+                      : hudSnapshot?.formEvaluation.hasRejectionFault
+                      ? "border-rose-500/50 bg-rose-950/90 text-rose-200"
+                      : "border-slate-700/80 bg-[#05070B]/90 text-slate-100"
+                  }`}
+                >
+                  {cueText}
+                </div>
+              </div>
+
+              {/* Camera Error Recovery Overlay */}
+              {mode === "camera" && effectivePhase === "error" ? (
+                <div className="absolute inset-0 flex flex-col items-center justify-center bg-[#05070B]/95 p-6 text-center">
+                  <AlertTriangle className="h-10 w-10 text-amber-400" />
+                  <h3 className="mt-3 text-lg font-bold text-white">
+                    {errorCode === "permission_denied"
+                      ? "Camera Permission Needed"
+                      : "Camera Unavailable"}
+                  </h3>
+                  <p className="mt-1 max-w-md text-sm text-slate-300">
+                    {statusDetail}
+                  </p>
+                  <div className="mt-5 flex flex-wrap justify-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => updateSettings({ cameraConsentGranted: true })}
+                      className="rounded-xl border border-slate-700 bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800"
+                    >
+                      Retry Camera
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setMode("simulator")}
+                      className="rounded-xl bg-cyan-400 px-4 py-2 text-xs font-bold text-slate-950 hover:bg-cyan-300"
+                    >
+                      Switch to AI Pose Simulator
+                    </button>
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          )}
+
+          {/* Bottom Controls Bar */}
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-800/80 bg-[#080B11] px-4 py-3 text-xs">
+            {mode === "simulator" ? (
+              <div className="flex flex-wrap items-center gap-2">
+                <label className="text-slate-400" htmlFor="sim-preset">
+                  Scenario:
+                </label>
+                <select
+                  id="sim-preset"
+                  value={simPreset}
+                  onChange={(e) => {
+                    handleResetSet();
+                    setSimPreset(e.target.value as SimulationPreset);
+                  }}
+                  className="rounded-lg border border-slate-700 bg-[#0D1219] px-2.5 py-1.5 text-xs text-white"
+                >
+                  {SIM_PRESET_OPTIONS.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  onClick={() => setSimPlaying((p) => !p)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-slate-200 hover:bg-slate-800"
+                >
+                  {simPlaying ? (
+                    <>
+                      <Pause className="h-3.5 w-3.5" /> Pause Sim
+                    </>
+                  ) : (
+                    <>
+                      <Play className="h-3.5 w-3.5" /> Resume Sim
+                    </>
+                  )}
+                </button>
+              </div>
+            ) : (
+              <div className="flex flex-wrap items-center gap-2">
+                {devices.length > 0 ? (
+                  <select
+                    aria-label="Select camera device"
+                    value={settings.selectedCameraId}
+                    onChange={(e) =>
+                      updateSettings({ selectedCameraId: e.target.value })
+                    }
+                    className="rounded-lg border border-slate-700 bg-[#0D1219] px-2.5 py-1.5 text-xs text-white"
+                  >
+                    <option value="">Default Camera</option>
+                    {devices.map((d) => (
+                      <option key={d.deviceId} value={d.deviceId}>
+                        {d.label}
+                      </option>
+                    ))}
+                  </select>
+                ) : null}
+                <button
+                  type="button"
+                  onClick={() =>
+                    updateSettings({ mirrorVideo: !settings.mirrorVideo })
+                  }
+                  className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-slate-200"
+                >
+                  Mirror: {settings.mirrorVideo ? "On" : "Off"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (enginePhase === "paused") {
+                      controllerRef.current?.resume();
+                    } else {
+                      controllerRef.current?.pause();
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-slate-200"
+                >
+                  {enginePhase === "paused" ? (
+                    <>
+                      <Play className="h-3.5 w-3.5" /> Resume
+                    </>
+                  ) : (
+                    <>
+                      <Pause className="h-3.5 w-3.5" /> Pause
+                    </>
+                  )}
+                </button>
+              </div>
+            )}
+
+            <div className="flex items-center gap-3 text-slate-400">
+              <span>
+                Elbow:{" "}
+                <strong className="font-mono text-white">
+                  {hudSnapshot?.currentElbowAngleDeg !== null &&
+                  hudSnapshot?.currentElbowAngleDeg !== undefined
+                    ? `${Math.round(hudSnapshot.currentElbowAngleDeg)}°`
+                    : "--"}
+                </strong>
+              </span>
+              <span>
+                Plank:{" "}
+                <strong className="font-mono text-white">
+                  {hudPacket?.metrics.bodyAlignmentAngleDeg !== null &&
+                  hudPacket?.metrics.bodyAlignmentAngleDeg !== undefined
+                    ? `${Math.round(hudPacket.metrics.bodyAlignmentAngleDeg)}°`
+                    : "--"}
+                </strong>
+              </span>
+              <span>
+                View:{" "}
+                <strong className="text-cyan-300">
+                  {hudPacket?.metrics.estimatedCameraView ?? "unknown"}
+                </strong>
+              </span>
+            </div>
+          </div>
+        </section>
+
+        {/* Right Telemetry & Rep Log Rail */}
+        <aside className="flex flex-col gap-4">
+          <div className="rounded-2xl border border-slate-800 bg-[#0D1219] p-4">
+            <div className="flex items-center justify-between">
+              <h2 className="text-sm font-bold text-white">
+                Live Biomechanics
+              </h2>
+              <Activity className="h-4 w-4 text-emerald-400" />
+            </div>
+            <dl className="mt-3 grid grid-cols-2 gap-2.5 text-xs">
+              <div className="rounded-xl border border-slate-800 bg-[#080B11] p-2.5">
+                <dt className="text-slate-400">Confidence</dt>
+                <dd className="mt-0.5 font-mono text-base font-bold text-white tabular-nums">
+                  {Math.round((hudPacket?.confidenceScore ?? 0) * 100)}%
+                </dd>
+              </div>
+              <div className="rounded-xl border border-slate-800 bg-[#080B11] p-2.5">
+                <dt className="text-slate-400">XP Multiplier</dt>
+                <dd className="mt-0.5 font-mono text-base font-bold text-emerald-400 tabular-nums">
+                  {activeSpec.xpMultiplier}x
+                </dd>
+              </div>
+              <div className="rounded-xl border border-slate-800 bg-[#080B11] p-2.5">
+                <dt className="text-slate-400">Hand Span Ratio</dt>
+                <dd className="mt-0.5 font-mono text-sm font-semibold text-slate-100 tabular-nums">
+                  {hudPacket?.metrics.handToShoulderWidthRatio?.toFixed(2) ?? "--"}x
+                </dd>
+              </div>
+              <div className="rounded-xl border border-slate-800 bg-[#080B11] p-2.5">
+                <dt className="text-slate-400">Shoulder Flare</dt>
+                <dd className="mt-0.5 font-mono text-sm font-semibold text-slate-100 tabular-nums">
+                  {hudPacket?.metrics.shoulderFlareDeg
+                    ? `${Math.round(hudPacket.metrics.shoulderFlareDeg)}°`
+                    : "--"}
+                </dd>
+              </div>
+            </dl>
+            <p className="mt-3 text-[11px] text-slate-500">
+              Angles are monocular pose-estimated fitness heuristics, not clinical measurements.
+            </p>
+          </div>
+
+          <div className="flex flex-1 flex-col rounded-2xl border border-slate-800 bg-[#0D1219] p-4">
+            <h2 className="text-sm font-bold text-white">Rep Validation Feed</h2>
+            <div className="mt-3 max-h-[360px] flex-1 space-y-2 overflow-y-auto">
+              {repLog.length === 0 ? (
+                <p className="rounded-xl border border-dashed border-slate-800 p-4 text-center text-xs text-slate-500">
+                  Perform push-ups in view (or enable Simulator Mode) to see verified & rejected repetitions in real time.
+                </p>
+              ) : (
+                repLog.map((rep) => (
+                  <div
+                    key={rep.id}
+                    className={`rounded-xl border p-3 text-xs ${
+                      rep.isValid
+                        ? "border-emerald-500/30 bg-emerald-950/20"
+                        : "border-rose-500/30 bg-rose-950/25"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="inline-flex items-center gap-1.5 font-semibold text-white">
+                        {rep.isValid ? (
+                          <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
+                        ) : (
+                          <XCircle className="h-3.5 w-3.5 text-rose-400" />
+                        )}
+                        Rep #{rep.repNumber} ·{" "}
+                        {CATEGORY_BY_SLUG[rep.category]?.shortName}
+                      </span>
+                      <span className="font-mono font-bold tabular-nums text-slate-200">
+                        {rep.formQualityScore}%
+                      </span>
+                    </div>
+                    {rep.isValid ? (
+                      <p className="mt-1 text-[11px] text-emerald-300/90 tabular-nums">
+                        Depth {rep.minElbowAngleDeg}° · {rep.durationMs} ms
+                      </p>
+                    ) : (
+                      <p className="mt-1 text-[11px] text-rose-300">
+                        Rejected: {rep.correctiveTip ?? rep.rejectionReason}
+                      </p>
+                    )}
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </aside>
+      </div>
+    </div>
+  );
+}
