@@ -32,6 +32,23 @@ import {
   wipeAllLocalData,
 } from "@/lib/storage/indexedDbStore";
 import {
+  createDefaultTrainingState,
+  getAllTrainingPlans,
+  getScheduledDayForDate,
+  getTrainingPlanById,
+  makeDayCompletionKey,
+  toPlanDateKey,
+} from "@/lib/training/plans";
+import {
+  ActiveWeekStatus,
+  resolveActiveWeek,
+} from "@/lib/training/progressionEngine";
+import {
+  TrainingDayPlan,
+  TrainingPlan,
+  TrainingProgressState,
+} from "@/lib/training/types";
+import {
   createDefaultReminders,
   shouldReminderFire,
 } from "@/lib/storage/reminderScheduler";
@@ -64,10 +81,20 @@ interface AppContextValue {
   totalXp: number;
   avgFormQuality: number;
   categoryStats: Record<PushUpCategorySlug, CategoryProgressSummary>;
+  trainingState: TrainingProgressState;
+  allPlans: TrainingPlan[];
+  activePlan: TrainingPlan | null;
+  todayPlanDay: TrainingDayPlan | null;
+  activeWeekStatus: ActiveWeekStatus | null;
   activeAlarm: ReminderRule | null;
   updateProfile: (patch: Partial<UserProfile>) => void;
   updateSettings: (patch: Partial<AppSettings>) => void;
   setReminders: (next: ReminderRule[]) => void;
+  activatePlan: (planId: string) => void;
+  setWeekOffset: (offset: number) => void;
+  toggleDeloadWeek: (weekNumber: number) => void;
+  saveCustomPlan: (plan: TrainingPlan) => void;
+  deleteCustomPlan: (planId: string) => void;
   addWorkoutSession: (session: WorkoutSessionDTO) => Promise<void>;
   loadSampleHistory: () => Promise<void>;
   exportAllData: () => void;
@@ -98,6 +125,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [reminders, setRemindersState] = useState<ReminderRule[]>([]);
   const [sessions, setSessions] = useState<WorkoutSessionDTO[]>([]);
+  const [trainingState, setTrainingState] = useState<TrainingProgressState>(() =>
+    createDefaultTrainingState()
+  );
   const [activeAlarm, setActiveAlarm] = useState<ReminderRule | null>(null);
 
   useEffect(() => {
@@ -109,6 +139,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setSettings(loaded.settings);
       setRemindersState(loaded.reminders);
       setSessions(loaded.sessions);
+      setTrainingState(loaded.training);
       setIsHydrated(true);
     });
     return () => {
@@ -117,8 +148,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const persistMeta = useCallback(
-    (nextProfile: UserProfile, nextSettings: AppSettings, nextReminders: ReminderRule[]) => {
-      void savePersistedMeta(nextProfile, nextSettings, nextReminders);
+    (
+      nextProfile: UserProfile,
+      nextSettings: AppSettings,
+      nextReminders: ReminderRule[],
+      nextTraining: TrainingProgressState
+    ) => {
+      void savePersistedMeta(nextProfile, nextSettings, nextReminders, nextTraining);
     },
     []
   );
@@ -127,36 +163,133 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     (patch: Partial<UserProfile>) => {
       setProfile((prev) => {
         const next = { ...prev, ...patch };
-        persistMeta(next, settings, reminders);
+        persistMeta(next, settings, reminders, trainingState);
         return next;
       });
     },
-    [persistMeta, reminders, settings]
+    [persistMeta, reminders, settings, trainingState]
   );
 
   const updateSettings = useCallback(
     (patch: Partial<AppSettings>) => {
       setSettings((prev) => {
         const next = { ...prev, ...patch };
-        persistMeta(profile, next, reminders);
+        persistMeta(profile, next, reminders, trainingState);
         return next;
       });
     },
-    [persistMeta, profile, reminders]
+    [persistMeta, profile, reminders, trainingState]
   );
 
   const setReminders = useCallback(
     (next: ReminderRule[]) => {
       setRemindersState(next);
-      persistMeta(profile, settings, next);
+      persistMeta(profile, settings, next, trainingState);
     },
-    [persistMeta, profile, settings]
+    [persistMeta, profile, settings, trainingState]
   );
 
-  const addWorkoutSession = useCallback(async (session: WorkoutSessionDTO) => {
-    setSessions((prev) => [session, ...prev.filter((s) => s.id !== session.id)]);
-    await saveWorkoutSession(session);
-  }, []);
+  const updateTrainingState = useCallback(
+    (updater: (prev: TrainingProgressState) => TrainingProgressState) => {
+      setTrainingState((prev) => {
+        const next = updater(prev);
+        persistMeta(profile, settings, reminders, next);
+        return next;
+      });
+    },
+    [persistMeta, profile, reminders, settings]
+  );
+
+  const activatePlan = useCallback(
+    (planId: string) => {
+      const todayKey = toPlanDateKey(new Date());
+      updateTrainingState((prev) => ({
+        ...prev,
+        activePlanId: planId,
+        startedAtIso: todayKey,
+        manualWeekOffset: 0,
+      }));
+    },
+    [updateTrainingState]
+  );
+
+  const setWeekOffset = useCallback(
+    (offset: number) => {
+      updateTrainingState((prev) => ({
+        ...prev,
+        manualWeekOffset: offset,
+      }));
+    },
+    [updateTrainingState]
+  );
+
+  const toggleDeloadWeek = useCallback(
+    (weekNumber: number) => {
+      updateTrainingState((prev) => {
+        const has = prev.deloadOverrideWeeks.includes(weekNumber);
+        return {
+          ...prev,
+          deloadOverrideWeeks: has
+            ? prev.deloadOverrideWeeks.filter((w) => w !== weekNumber)
+            : [...prev.deloadOverrideWeeks, weekNumber],
+        };
+      });
+    },
+    [updateTrainingState]
+  );
+
+  const saveCustomPlan = useCallback(
+    (plan: TrainingPlan) => {
+      updateTrainingState((prev) => ({
+        ...prev,
+        customPlans: [
+          plan,
+          ...prev.customPlans.filter((p) => p.id !== plan.id),
+        ],
+        activePlanId: plan.id,
+        startedAtIso: toPlanDateKey(new Date()),
+        manualWeekOffset: 0,
+      }));
+    },
+    [updateTrainingState]
+  );
+
+  const deleteCustomPlan = useCallback(
+    (planId: string) => {
+      updateTrainingState((prev) => ({
+        ...prev,
+        customPlans: prev.customPlans.filter((p) => p.id !== planId),
+        activePlanId:
+          prev.activePlanId === planId
+            ? createDefaultTrainingState().activePlanId
+            : prev.activePlanId,
+      }));
+    },
+    [updateTrainingState]
+  );
+
+  const addWorkoutSession = useCallback(
+    async (session: WorkoutSessionDTO) => {
+      setSessions((prev) => [session, ...prev.filter((s) => s.id !== session.id)]);
+      await saveWorkoutSession(session);
+      if (session.planContext && session.verifiedReps > 0) {
+        const dateKey = toPlanDateKey(new Date(session.startedAt));
+        const completionKey = makeDayCompletionKey(
+          dateKey,
+          session.planContext.planId,
+          session.planContext.dayId
+        );
+        updateTrainingState((prev) => ({
+          ...prev,
+          completedDayKeys: {
+            ...prev.completedDayKeys,
+            [completionKey]: session.id,
+          },
+        }));
+      }
+    },
+    [updateTrainingState]
+  );
 
   const loadSampleHistory = useCallback(async () => {
     const samples = generateSampleSessions();
@@ -172,6 +305,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       settings,
       reminders,
       sessions,
+      training: trainingState,
     });
     const blob = new Blob([JSON.stringify(bundle, null, 2)], {
       type: "application/json",
@@ -182,14 +316,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     a.download = `apexform-export-${new Date().toISOString().slice(0, 10)}.json`;
     a.click();
     URL.revokeObjectURL(url);
-  }, [profile, reminders, sessions, settings]);
+  }, [profile, reminders, sessions, settings, trainingState]);
 
   const resetAllData = useCallback(async () => {
     await wipeAllLocalData();
-    setProfile({ ...DEFAULT_PROFILE, createdAt: new Date().toISOString() });
+    const todayIso = new Date().toISOString();
+    setProfile({ ...DEFAULT_PROFILE, createdAt: todayIso });
     setSettings({ ...DEFAULT_SETTINGS });
     setRemindersState(createDefaultReminders());
     setSessions([]);
+    setTrainingState(createDefaultTrainingState(todayIso.slice(0, 10)));
     setActiveAlarm(null);
   }, []);
 
@@ -373,6 +509,35 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     };
   }, [achievements, activity.currentStreak, sessions]);
 
+  const allPlans = useMemo(
+    () => getAllTrainingPlans(trainingState.customPlans),
+    [trainingState.customPlans]
+  );
+
+  const activePlan = useMemo(
+    () =>
+      getTrainingPlanById(trainingState.activePlanId, trainingState.customPlans) ??
+      allPlans[0] ??
+      null,
+    [allPlans, trainingState.activePlanId, trainingState.customPlans]
+  );
+
+  const todayPlanDay = useMemo(
+    () =>
+      clientNow && activePlan
+        ? getScheduledDayForDate(activePlan, clientNow)
+        : null,
+    [activePlan, clientNow]
+  );
+
+  const activeWeekStatus = useMemo(
+    () =>
+      clientNow && activePlan
+        ? resolveActiveWeek(activePlan, trainingState, clientNow)
+        : null,
+    [activePlan, clientNow, trainingState]
+  );
+
   const value: AppContextValue = {
     isHydrated,
     clientNow,
@@ -388,10 +553,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     totalXp: derivedMetrics.totalXp,
     avgFormQuality: derivedMetrics.avgFormQuality,
     categoryStats: derivedMetrics.categoryStats,
+    trainingState,
+    allPlans,
+    activePlan,
+    todayPlanDay,
+    activeWeekStatus,
     activeAlarm,
     updateProfile,
     updateSettings,
     setReminders,
+    activatePlan,
+    setWeekOffset,
+    toggleDeloadWeek,
+    saveCustomPlan,
+    deleteCustomPlan,
     addWorkoutSession,
     loadSampleHistory,
     exportAllData,

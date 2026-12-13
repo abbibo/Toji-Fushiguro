@@ -73,6 +73,12 @@ export interface LandmarkPoint {
 
 export type LightingStatus = "good" | "too_dark" | "too_bright" | "low_contrast";
 export type SharpnessStatus = "sharp" | "blurry";
+export type FramingStatus =
+  | "optimal"
+  | "too_close"
+  | "too_far"
+  | "edge_clipped"
+  | "no_person";
 
 export interface EnvironmentDiagnostics {
   meanLuminance: number;
@@ -82,6 +88,7 @@ export interface EnvironmentDiagnostics {
   lightingStatus: LightingStatus;
   sharpnessStatus: SharpnessStatus;
   openCvActive: boolean;
+  lowLightEnhanced?: boolean;
 }
 
 export type CameraViewEstimate = "side" | "angled_45" | "front" | "unknown";
@@ -122,6 +129,8 @@ export interface TrackingFramePacket {
   trackId: string | null;
   detectedPersonCount: number;
   trackingStatus: TrackingStatus;
+  framingStatus: FramingStatus;
+  framingGuidance: string | null;
   confidenceScore: number;
   landmarks: LandmarkPoint[];
   worldLandmarks: LandmarkPoint[];
@@ -132,6 +141,7 @@ export interface TrackingFramePacket {
     inferenceLatencyMs: number;
     openCvLatencyMs: number;
     delegate: DelegateMode;
+    modelComplexity: "lite" | "full";
     processingWidth: number;
     processingHeight: number;
   };
@@ -147,19 +157,21 @@ export interface TrackingEngineConfig {
   preferredDelegate: "AUTO" | "GPU" | "CPU";
   modelComplexity: "lite" | "full";
   enableOpenCvDiagnostics: boolean;
+  enableLowLightEnhancement: boolean;
   mirrorVideo: boolean;
 }
 
 export const DEFAULT_TRACKING_CONFIG: TrackingEngineConfig = {
-  numPoses: 2,
-  minPoseDetectionConfidence: 0.55,
-  minPosePresenceConfidence: 0.55,
-  minTrackingConfidence: 0.55,
-  jointVisibilityThreshold: 0.5,
-  occlusionGraceMs: 350,
+  numPoses: 1,
+  minPoseDetectionConfidence: 0.45,
+  minPosePresenceConfidence: 0.45,
+  minTrackingConfidence: 0.45,
+  jointVisibilityThreshold: 0.38,
+  occlusionGraceMs: 450,
   preferredDelegate: "AUTO",
-  modelComplexity: "lite",
+  modelComplexity: "full",
   enableOpenCvDiagnostics: true,
+  enableLowLightEnhancement: true,
   mirrorVideo: true,
 };
 
@@ -196,6 +208,7 @@ export type WorkerOutboundMessage =
   | {
       type: "READY";
       delegate: DelegateMode;
+      modelComplexity: "lite" | "full";
       openCvActive: boolean;
     }
   | {

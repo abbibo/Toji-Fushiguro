@@ -24,9 +24,6 @@ export function distance3D(a: Point3D, b: Point3D): number {
   return Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
 }
 
-/**
- * Computes interior angle (0..180 degrees) at vertex `b` formed by segments `ba` and `bc`.
- */
 export function calculateAngle2D(a: Point2D, b: Point2D, c: Point2D): number | null {
   const bax = a.x - b.x;
   const bay = a.y - b.y;
@@ -61,8 +58,17 @@ export function calculateAngle3D(a: Point3D, b: Point3D, c: Point3D): number | n
   return (Math.acos(cosTheta) * 180) / Math.PI;
 }
 
-function isReliable(lm: LandmarkPoint | undefined, minVis = 0.42): lm is LandmarkPoint {
+function isReliable(lm: LandmarkPoint | undefined, minVis = 0.36): lm is LandmarkPoint {
   return Boolean(lm && lm.visibility >= minVis);
+}
+
+function hasValid3DTriple(
+  a: LandmarkPoint | undefined,
+  b: LandmarkPoint | undefined,
+  c: LandmarkPoint | undefined
+): boolean {
+  if (!a || !b || !c) return false;
+  return distance3D(a, b) > 1e-4 && distance3D(b, c) > 1e-4;
 }
 
 function midpoint(a: LandmarkPoint, b: LandmarkPoint): Point3D {
@@ -85,13 +91,13 @@ export function estimateCameraView(
   const lh = landmarks[POSE_LANDMARK.LEFT_HIP];
   const rh = landmarks[POSE_LANDMARK.RIGHT_HIP];
 
-  if (!isReliable(ls, 0.35) || !isReliable(rs, 0.35)) {
+  if (!isReliable(ls, 0.3) || !isReliable(rs, 0.3)) {
     return "unknown";
   }
 
   const shoulderSpan2D = distance2D(ls, rs);
   let torsoLen = 0.25;
-  if (isReliable(lh, 0.35) && isReliable(rh, 0.35)) {
+  if (isReliable(lh, 0.3) && isReliable(rh, 0.3)) {
     const midShoulder = midpoint(ls, rs);
     const midHip = midpoint(lh, rh);
     torsoLen = Math.max(distance2D(midShoulder, midHip), 0.08);
@@ -121,8 +127,8 @@ export function createKinematicsContext(): KinematicsContext {
 
 /**
  * Computes biomechanical angles, ratios, and velocities from smoothed normalized
- * and 3D world landmarks. All measurements are pose-estimated coaching heuristics,
- * not clinical biomechanical telemetry.
+ * and 3D world landmarks. Consistently uses 3D metric world coordinates whenever
+ * available to prevent mid-rep 2D/3D angle snapping.
  */
 export function computeMovementMetrics(
   landmarks: ReadonlyArray<LandmarkPoint>,
@@ -143,8 +149,6 @@ export function computeMovementMetrics(
   const la = landmarks[POSE_LANDMARK.LEFT_ANKLE];
   const ra = landmarks[POSE_LANDMARK.RIGHT_ANKLE];
 
-  // Prefer 3D world landmarks for elbow flexion when both joints exist cleanly,
-  // falling back to 2D image landmarks for crisp responsiveness.
   const wls = worldLandmarks[POSE_LANDMARK.LEFT_SHOULDER];
   const wrs = worldLandmarks[POSE_LANDMARK.RIGHT_SHOULDER];
   const wle = worldLandmarks[POSE_LANDMARK.LEFT_ELBOW];
@@ -155,26 +159,25 @@ export function computeMovementMetrics(
   const leftVis = Math.min(ls?.visibility ?? 0, le?.visibility ?? 0, lw?.visibility ?? 0);
   const rightVis = Math.min(rs?.visibility ?? 0, re?.visibility ?? 0, rw?.visibility ?? 0);
 
+  // Use 3D world coordinates consistently when valid (avoids 15-25 deg 2D/3D flicker jumps)
   let leftElbowAngleDeg: number | null = null;
-  if (leftVis >= 0.4 && ls && le && lw) {
-    leftElbowAngleDeg =
-      wls && wle && wlw && leftVis >= 0.55
-        ? calculateAngle3D(wls, wle, wlw)
-        : calculateAngle2D(ls, le, lw);
+  if (leftVis >= 0.3 && ls && le && lw) {
+    leftElbowAngleDeg = hasValid3DTriple(wls, wle, wlw)
+      ? calculateAngle3D(wls!, wle!, wlw!)
+      : calculateAngle2D(ls, le, lw);
   }
 
   let rightElbowAngleDeg: number | null = null;
-  if (rightVis >= 0.4 && rs && re && rw) {
-    rightElbowAngleDeg =
-      wrs && wre && wrw && rightVis >= 0.55
-        ? calculateAngle3D(wrs, wre, wrw)
-        : calculateAngle2D(rs, re, rw);
+  if (rightVis >= 0.3 && rs && re && rw) {
+    rightElbowAngleDeg = hasValid3DTriple(wrs, wre, wrw)
+      ? calculateAngle3D(wrs!, wre!, wrw!)
+      : calculateAngle2D(rs, re, rw);
   }
 
   let dominantSide: "left" | "right" | "both" = "both";
   let activeElbowAngleDeg: number | null = null;
   if (leftElbowAngleDeg !== null && rightElbowAngleDeg !== null) {
-    if (Math.abs(leftVis - rightVis) > 0.25) {
+    if (Math.abs(leftVis - rightVis) > 0.22) {
       dominantSide = leftVis > rightVis ? "left" : "right";
       activeElbowAngleDeg =
         dominantSide === "left" ? leftElbowAngleDeg : rightElbowAngleDeg;
@@ -194,9 +197,9 @@ export function computeMovementMetrics(
   const leftKneeVis = Math.min(lh?.visibility ?? 0, lk?.visibility ?? 0, la?.visibility ?? 0);
   const rightKneeVis = Math.min(rh?.visibility ?? 0, rk?.visibility ?? 0, ra?.visibility ?? 0);
   const leftKneeAngle =
-    leftKneeVis >= 0.38 && lh && lk && la ? calculateAngle2D(lh, lk, la) : null;
+    leftKneeVis >= 0.32 && lh && lk && la ? calculateAngle2D(lh, lk, la) : null;
   const rightKneeAngle =
-    rightKneeVis >= 0.38 && rh && rk && ra ? calculateAngle2D(rh, rk, ra) : null;
+    rightKneeVis >= 0.32 && rh && rk && ra ? calculateAngle2D(rh, rk, ra) : null;
 
   let kneeAngleDeg: number | null = null;
   if (leftKneeAngle !== null && rightKneeAngle !== null) {
@@ -208,15 +211,15 @@ export function computeMovementMetrics(
   // Body plank linearity: shoulder -> hip -> ankle (or knee when performing knee push-ups)
   const useKneeAsAnchor = kneeAngleDeg !== null && kneeAngleDeg < 135;
   const leftBodyAngle =
-    isReliable(ls, 0.4) &&
-    isReliable(lh, 0.4) &&
-    (useKneeAsAnchor ? isReliable(lk, 0.38) : isReliable(la, 0.38))
+    isReliable(ls, 0.34) &&
+    isReliable(lh, 0.34) &&
+    (useKneeAsAnchor ? isReliable(lk, 0.32) : isReliable(la, 0.32))
       ? calculateAngle2D(ls, lh, useKneeAsAnchor ? lk! : la!)
       : null;
   const rightBodyAngle =
-    isReliable(rs, 0.4) &&
-    isReliable(rh, 0.4) &&
-    (useKneeAsAnchor ? isReliable(rk, 0.38) : isReliable(ra, 0.38))
+    isReliable(rs, 0.34) &&
+    isReliable(rh, 0.34) &&
+    (useKneeAsAnchor ? isReliable(rk, 0.32) : isReliable(ra, 0.32))
       ? calculateAngle2D(rs, rh, useKneeAsAnchor ? rk! : ra!)
       : null;
 
@@ -229,11 +232,11 @@ export function computeMovementMetrics(
 
   // Shoulder flare (hip-shoulder-elbow angle)
   const leftFlare =
-    isReliable(lh, 0.4) && isReliable(ls, 0.4) && isReliable(le, 0.4)
+    isReliable(lh, 0.34) && isReliable(ls, 0.34) && isReliable(le, 0.34)
       ? calculateAngle2D(lh, ls, le)
       : null;
   const rightFlare =
-    isReliable(rh, 0.4) && isReliable(rs, 0.4) && isReliable(re, 0.4)
+    isReliable(rh, 0.34) && isReliable(rs, 0.34) && isReliable(re, 0.34)
       ? calculateAngle2D(rh, rs, re)
       : null;
   const shoulderFlareDeg =
@@ -241,53 +244,57 @@ export function computeMovementMetrics(
       ? (leftFlare + rightFlare) / 2
       : leftFlare ?? rightFlare;
 
-  // Torso pitch angle relative to horizontal (+ means shoulders higher than hips/ankles = incline/standing)
   const cameraView = estimateCameraView(landmarks);
   let torsoPitchDeg: number | null = null;
   let hipToShoulderDeltaY: number | null = null;
   let ankleToShoulderDeltaY: number | null = null;
 
   const shoulderMid =
-    isReliable(ls, 0.35) && isReliable(rs, 0.35)
+    isReliable(ls, 0.32) && isReliable(rs, 0.32)
       ? midpoint(ls, rs)
-      : isReliable(ls, 0.35)
+      : isReliable(ls, 0.32)
       ? ls
-      : isReliable(rs, 0.35)
+      : isReliable(rs, 0.32)
       ? rs
       : null;
 
   const hipMid =
-    isReliable(lh, 0.35) && isReliable(rh, 0.35)
+    isReliable(lh, 0.32) && isReliable(rh, 0.32)
       ? midpoint(lh, rh)
-      : isReliable(lh, 0.35)
+      : isReliable(lh, 0.32)
       ? lh
-      : isReliable(rh, 0.35)
+      : isReliable(rh, 0.32)
       ? rh
       : null;
 
   const ankleMid =
-    isReliable(la, 0.35) && isReliable(ra, 0.35)
+    isReliable(la, 0.32) && isReliable(ra, 0.32)
       ? midpoint(la, ra)
-      : isReliable(la, 0.35)
+      : isReliable(la, 0.32)
       ? la
-      : isReliable(ra, 0.35)
+      : isReliable(ra, 0.32)
       ? ra
       : null;
 
   if (shoulderMid && hipMid) {
-    hipToShoulderDeltaY = hipMid.y - shoulderMid.y; // positive when shoulders are visually higher (smaller y)
+    hipToShoulderDeltaY = hipMid.y - shoulderMid.y;
     const anchor = ankleMid ?? hipMid;
     if (ankleMid) {
       ankleToShoulderDeltaY = ankleMid.y - shoulderMid.y;
     }
     const dx = Math.abs(anchor.x - shoulderMid.x);
-    const dy = anchor.y - shoulderMid.y; // +dy = anchor lower on screen = incline/upright
-    // If facing camera (front view), horizontal depth is compressed in 2D; check world Z/Y if available
-    if (cameraView === "front" && wls && wrs && worldLandmarks[POSE_LANDMARK.LEFT_HIP] && worldLandmarks[POSE_LANDMARK.RIGHT_HIP]) {
-      const wmShoulder = midpoint(wls as LandmarkPoint, wrs as LandmarkPoint);
+    const dy = anchor.y - shoulderMid.y;
+    if (
+      cameraView === "front" &&
+      wls &&
+      wrs &&
+      worldLandmarks[POSE_LANDMARK.LEFT_HIP] &&
+      worldLandmarks[POSE_LANDMARK.RIGHT_HIP]
+    ) {
+      const wmShoulder = midpoint(wls, wrs);
       const wmHip = midpoint(
-        worldLandmarks[POSE_LANDMARK.LEFT_HIP] as LandmarkPoint,
-        worldLandmarks[POSE_LANDMARK.RIGHT_HIP] as LandmarkPoint
+        worldLandmarks[POSE_LANDMARK.LEFT_HIP],
+        worldLandmarks[POSE_LANDMARK.RIGHT_HIP]
       );
       const wdy = wmHip.y - wmShoulder.y;
       const wdz = Math.abs(wmHip.z - wmShoulder.z);
@@ -297,14 +304,13 @@ export function computeMovementMetrics(
     }
   }
 
-  // Hand-width to shoulder-width ratio
   let handToShoulderWidthRatio: number | null = null;
   let wristVerticalOffsetNorm: number | null = null;
   if (
-    isReliable(ls, 0.4) &&
-    isReliable(rs, 0.4) &&
-    isReliable(lw, 0.4) &&
-    isReliable(rw, 0.4) &&
+    isReliable(ls, 0.34) &&
+    isReliable(rs, 0.34) &&
+    isReliable(lw, 0.34) &&
+    isReliable(rw, 0.34) &&
     cameraView !== "side"
   ) {
     const shoulderSpan = distance2D(ls, rs);
@@ -317,19 +323,17 @@ export function computeMovementMetrics(
     wristVerticalOffsetNorm = wristMidY - shoulderMidY;
   }
 
-  // Asymmetry index for Archer push-ups
   let asymmetryIndex: number | null = null;
   if (leftElbowAngleDeg !== null && rightElbowAngleDeg !== null) {
     asymmetryIndex = Math.abs(leftElbowAngleDeg - rightElbowAngleDeg) / 180;
   }
 
-  // Velocities (normalized units / second)
   const wristMid =
-    isReliable(lw, 0.4) && isReliable(rw, 0.4)
+    isReliable(lw, 0.34) && isReliable(rw, 0.34)
       ? midpoint(lw, rw)
-      : isReliable(lw, 0.4)
+      : isReliable(lw, 0.34)
       ? lw
-      : isReliable(rw, 0.4)
+      : isReliable(rw, 0.34)
       ? rw
       : null;
 
@@ -340,7 +344,6 @@ export function computeMovementMetrics(
     const dtSec = (timestampMs - ctx.prevTimestampMs) / 1000;
     if (dtSec > 0 && dtSec < 1.0) {
       if (shoulderMid && ctx.prevShoulderY !== null) {
-        // Negative y delta = moving upward on screen -> positive upward velocity
         shoulderVerticalVelocity = (ctx.prevShoulderY - shoulderMid.y) / dtSec;
       }
       if (wristMid && ctx.prevWristY !== null) {
@@ -354,7 +357,6 @@ export function computeMovementMetrics(
   ctx.prevTimestampMs = timestampMs;
   ctx.prevElbowAngleDeg = activeElbowAngleDeg;
 
-  // Normalized chest depth progress 0 (locked out ~170°) -> 1 (bottom ~85°)
   const chestDepthRatio =
     activeElbowAngleDeg === null
       ? 0

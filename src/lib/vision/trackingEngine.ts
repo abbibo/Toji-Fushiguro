@@ -8,6 +8,7 @@ import { DEFAULT_ENV_DIAGNOSTICS } from "./openCvDiagnostics";
 import {
   DelegateMode,
   EnvironmentDiagnostics,
+  FramingStatus,
   LandmarkPoint,
   POSE_LANDMARK,
   RawLandmarkInput,
@@ -22,15 +23,32 @@ interface TrackSlot {
   lastSeenMs: number;
 }
 
-const CRITICAL_PUSHUP_JOINTS = [
+const LEFT_CHAIN_JOINTS = [
+  POSE_LANDMARK.LEFT_SHOULDER,
+  POSE_LANDMARK.LEFT_ELBOW,
+  POSE_LANDMARK.LEFT_WRIST,
+  POSE_LANDMARK.LEFT_HIP,
+];
+
+const RIGHT_CHAIN_JOINTS = [
+  POSE_LANDMARK.RIGHT_SHOULDER,
+  POSE_LANDMARK.RIGHT_ELBOW,
+  POSE_LANDMARK.RIGHT_WRIST,
+  POSE_LANDMARK.RIGHT_HIP,
+];
+
+const ALL_BODY_BOX_JOINTS = [
+  POSE_LANDMARK.NOSE,
   POSE_LANDMARK.LEFT_SHOULDER,
   POSE_LANDMARK.RIGHT_SHOULDER,
-  POSE_LANDMARK.LEFT_ELBOW,
-  POSE_LANDMARK.RIGHT_ELBOW,
   POSE_LANDMARK.LEFT_WRIST,
   POSE_LANDMARK.RIGHT_WRIST,
   POSE_LANDMARK.LEFT_HIP,
   POSE_LANDMARK.RIGHT_HIP,
+  POSE_LANDMARK.LEFT_KNEE,
+  POSE_LANDMARK.RIGHT_KNEE,
+  POSE_LANDMARK.LEFT_ANKLE,
+  POSE_LANDMARK.RIGHT_ANKLE,
 ];
 
 function computeTorsoCentroid(landmarks: ReadonlyArray<RawLandmarkInput>): {
@@ -58,14 +76,66 @@ function computeTorsoCentroid(landmarks: ReadonlyArray<RawLandmarkInput>): {
   return { x: sx / count, y: sy / count };
 }
 
+function evaluateFramingBounds(
+  landmarks: ReadonlyArray<LandmarkPoint>,
+  visibilityThreshold: number
+): { status: FramingStatus; guidance: string | null } {
+  const visiblePoints = ALL_BODY_BOX_JOINTS.map((idx) => landmarks[idx]).filter(
+    (lm): lm is LandmarkPoint => Boolean(lm && lm.visibility >= visibilityThreshold)
+  );
+
+  if (visiblePoints.length < 4) {
+    return {
+      status: "edge_clipped",
+      guidance: "Step back slightly so your full body from wrists to ankles stays inside the frame.",
+    };
+  }
+
+  let minX = 1;
+  let maxX = 0;
+  let minY = 1;
+  let maxY = 0;
+  for (const pt of visiblePoints) {
+    if (pt.x < minX) minX = pt.x;
+    if (pt.x > maxX) maxX = pt.x;
+    if (pt.y < minY) minY = pt.y;
+    if (pt.y > maxY) maxY = pt.y;
+  }
+
+  const widthSpan = maxX - minX;
+  const heightSpan = maxY - minY;
+  const majorSpan = Math.max(widthSpan, heightSpan);
+
+  if (minX < 0.02 || maxX > 0.98 || minY < 0.02 || maxY > 0.98) {
+    return {
+      status: "edge_clipped",
+      guidance: "Part of your body is touching the frame edge — shift back 1–2 feet.",
+    };
+  }
+  if (majorSpan > 0.88) {
+    return {
+      status: "too_close",
+      guidance: "Camera is too close — move back slightly for full-body clearance.",
+    };
+  }
+  if (majorSpan < 0.22) {
+    return {
+      status: "too_far",
+      guidance: "Move closer (1.8–2.5 m) so joints are clearly resolved.",
+    };
+  }
+
+  return { status: "optimal", guidance: null };
+}
+
 /**
  * Maintains person track continuity across consecutive video frames, performs
  * adaptive landmark smoothing + occlusion grace handling, and emits standardized
  * `TrackingFramePacket` objects decoupled from UI rendering.
  */
 export class PoseTrackContinuityManager {
-  private readonly smoother2D = new PoseLandmarkSmoother(33, 1.4, 0.08);
-  private readonly smootherWorld = new PoseLandmarkSmoother(33, 1.4, 0.06);
+  private readonly smoother2D = new PoseLandmarkSmoother(33, 1.6, 0.08);
+  private readonly smootherWorld = new PoseLandmarkSmoother(33, 1.6, 0.06);
   private kinematicsCtx = createKinematicsContext();
   private tracks: TrackSlot[] = [];
   private primaryTrackId: string | null = null;
@@ -95,7 +165,6 @@ export class PoseTrackContinuityManager {
   ): { index: number; trackId: string } | null {
     if (poses.length === 0) return null;
 
-    // Expire stale tracks (> 1.8s absent)
     this.tracks = this.tracks.filter((t) => timestampMs - t.lastSeenMs <= 1800);
 
     const assignments: Array<{ poseIndex: number; trackId: string; dist: number }> = [];
@@ -106,7 +175,7 @@ export class PoseTrackContinuityManager {
 
       for (const slot of this.tracks) {
         const d = distance2D(centroid, slot.centroid);
-        if (d < 0.25 && d < bestDist) {
+        if (d < 0.28 && d < bestDist) {
           bestDist = d;
           bestTrack = slot;
         }
@@ -123,7 +192,6 @@ export class PoseTrackContinuityManager {
       }
     }
 
-    // Prefer keeping the locked primaryTrackId if still present
     if (this.primaryTrackId) {
       const existing = assignments.find((a) => a.trackId === this.primaryTrackId);
       if (existing) {
@@ -131,7 +199,6 @@ export class PoseTrackContinuityManager {
       }
     }
 
-    // Otherwise lock onto the person closest to center or most prominent
     const chosen = assignments[0];
     this.primaryTrackId = chosen.trackId;
     return { index: chosen.poseIndex, trackId: chosen.trackId };
@@ -147,6 +214,7 @@ export class PoseTrackContinuityManager {
     inferenceLatencyMs: number;
     openCvLatencyMs: number;
     delegate: DelegateMode;
+    modelComplexity?: "lite" | "full";
     processingWidth: number;
     processingHeight: number;
   }): TrackingFramePacket {
@@ -160,6 +228,7 @@ export class PoseTrackContinuityManager {
       inferenceLatencyMs,
       openCvLatencyMs,
       delegate,
+      modelComplexity = this.config.modelComplexity,
       processingWidth,
       processingHeight,
     } = params;
@@ -180,6 +249,8 @@ export class PoseTrackContinuityManager {
         trackId: null,
         detectedPersonCount: 0,
         trackingStatus: "no_person",
+        framingStatus: "no_person",
+        framingGuidance: "Step into the camera frame so your full body is visible.",
         confidenceScore: 0,
         landmarks: [],
         worldLandmarks: [],
@@ -208,6 +279,7 @@ export class PoseTrackContinuityManager {
           inferenceLatencyMs,
           openCvLatencyMs,
           delegate,
+          modelComplexity,
           processingWidth,
           processingHeight,
         },
@@ -231,17 +303,18 @@ export class PoseTrackContinuityManager {
       this.config.occlusionGraceMs
     );
 
-    const criticalVisibilities = CRITICAL_PUSHUP_JOINTS.map(
-      (idx) => landmarks[idx]?.visibility ?? 0
-    );
-    const avgCriticalVis =
-      criticalVisibilities.reduce((a, b) => a + b, 0) /
-      criticalVisibilities.length;
-    const visibleCriticalCount = criticalVisibilities.filter(
-      (v) => v >= this.config.jointVisibilityThreshold
-    ).length;
+    const visThresh = this.config.jointVisibilityThreshold;
+    const leftChainVis = LEFT_CHAIN_JOINTS.map((i) => landmarks[i]?.visibility ?? 0);
+    const rightChainVis = RIGHT_CHAIN_JOINTS.map((i) => landmarks[i]?.visibility ?? 0);
 
-    const interpolatedCount = landmarks.filter((lm) => lm.isInterpolated).length;
+    const leftChainCount = leftChainVis.filter((v) => v >= visThresh).length;
+    const rightChainCount = rightChainVis.filter((v) => v >= visThresh).length;
+    const dominantChainAvg = Math.max(
+      leftChainVis.reduce((a, b) => a + b, 0) / leftChainVis.length,
+      rightChainVis.reduce((a, b) => a + b, 0) / rightChainVis.length
+    );
+    const hasDominantChain = leftChainCount >= 3 || rightChainCount >= 3;
+
     const metrics = computeMovementMetrics(
       landmarks,
       worldLandmarks,
@@ -249,11 +322,13 @@ export class PoseTrackContinuityManager {
       this.kinematicsCtx
     );
 
+    const framing = evaluateFramingBounds(landmarks, visThresh);
+
     let trackingStatus: TrackingStatus = "tracking";
     const hasAtLeastOneArm =
       metrics.leftElbowAngleDeg !== null || metrics.rightElbowAngleDeg !== null;
 
-    if (!hasAtLeastOneArm || visibleCriticalCount < 4) {
+    if (!hasAtLeastOneArm || !hasDominantChain) {
       if (this.occlusionStartedMs === null) {
         this.occlusionStartedMs = timestampMs;
       }
@@ -261,7 +336,7 @@ export class PoseTrackContinuityManager {
         timestampMs - this.occlusionStartedMs > this.config.occlusionGraceMs
           ? "low_confidence"
           : "partial_occlusion";
-    } else if (interpolatedCount > 6 || avgCriticalVis < 0.55) {
+    } else if (dominantChainAvg < 0.42) {
       if (this.occlusionStartedMs === null) {
         this.occlusionStartedMs = timestampMs;
       }
@@ -281,7 +356,9 @@ export class PoseTrackContinuityManager {
       trackId: selected.trackId,
       detectedPersonCount: poses2D.length,
       trackingStatus,
-      confidenceScore: Math.max(0, Math.min(1, avgCriticalVis)),
+      framingStatus: framing.status,
+      framingGuidance: framing.guidance,
+      confidenceScore: Math.max(0, Math.min(1, dominantChainAvg)),
       landmarks,
       worldLandmarks,
       environment,
@@ -291,6 +368,7 @@ export class PoseTrackContinuityManager {
         inferenceLatencyMs,
         openCvLatencyMs,
         delegate,
+        modelComplexity,
         processingWidth,
         processingHeight,
       },

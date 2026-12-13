@@ -3,6 +3,7 @@ import {
   PUSHUP_CATEGORIES,
   PushUpCategorySlug,
 } from "./categories";
+import type { SessionPlanContext } from "../training/types";
 
 export type PowerTierName =
   | "Beginner"
@@ -61,6 +62,7 @@ export interface WorkoutSessionDTO {
   categoryBreakdown: Partial<Record<PushUpCategorySlug, number>>;
   reps: RepRecordDTO[];
   source: "camera" | "simulator";
+  planContext?: SessionPlanContext;
 }
 
 export interface TierProgress {

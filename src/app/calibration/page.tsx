@@ -30,6 +30,20 @@ export default function CalibrationPage() {
   const [statusDetail, setStatusDetail] = useState("Grant camera access to calibrate room lighting & body framing.");
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [packet, setPacket] = useState<TrackingFramePacket | null>(null);
+  const [videoDims, setVideoDims] = useState<{ width: number; height: number }>({
+    width: 960,
+    height: 540,
+  });
+
+  const syncVideoDimensions = useCallback(() => {
+    const v = videoRef.current;
+    if (!v || v.videoWidth <= 0 || v.videoHeight <= 0) return;
+    setVideoDims((prev) =>
+      prev.width === v.videoWidth && prev.height === v.videoHeight
+        ? prev
+        : { width: v.videoWidth, height: v.videoHeight }
+    );
+  }, []);
 
   const handlePacket = useCallback(
     (pkt: TrackingFramePacket) => {
@@ -73,7 +87,9 @@ export default function CalibrationPage() {
       },
       {
         preferredDelegate: settings.preferredDelegate,
+        modelComplexity: settings.modelComplexity,
         enableOpenCvDiagnostics: true,
+        enableLowLightEnhancement: true,
         mirrorVideo: settings.mirrorVideo,
       }
     );
@@ -91,6 +107,7 @@ export default function CalibrationPage() {
     handlePacket,
     settings.cameraConsentGranted,
     settings.mirrorVideo,
+    settings.modelComplexity,
     settings.preferredDelegate,
     settings.selectedCameraId,
   ]);
@@ -98,7 +115,7 @@ export default function CalibrationPage() {
   const checkVisible = (idxA: number, idxB: number) => {
     const a = packet?.landmarks[idxA];
     const b = packet?.landmarks[idxB];
-    return Boolean((a && a.visibility >= 0.5) || (b && b.visibility >= 0.5));
+    return Boolean((a && a.visibility >= 0.38) || (b && b.visibility >= 0.38));
   };
 
   const upperReady =
@@ -114,6 +131,7 @@ export default function CalibrationPage() {
   const lightingGood = !env || env.lightingStatus === "good";
   const sharpnessGood = !env || env.sharpnessStatus === "sharp";
   const viewOptimal = packet?.metrics.estimatedCameraView === "angled_45";
+  const framingOptimal = packet?.framingStatus === "optimal";
 
   return (
     <div className="space-y-6">
@@ -159,23 +177,30 @@ export default function CalibrationPage() {
               </button>
             </div>
           ) : (
-            <div className="relative aspect-video w-full">
-              <video
-                ref={videoRef}
-                playsInline
-                muted
-                className={`h-full w-full object-cover ${
-                  settings.mirrorVideo ? "-scale-x-100" : ""
-                }`}
-              />
-              <canvas
-                ref={canvasRef}
-                width={960}
-                height={540}
-                className="pointer-events-none absolute inset-0 h-full w-full object-cover"
-              />
-              {/* Framing guide rectangle */}
-              <div className="pointer-events-none absolute inset-6 rounded-2xl border-2 border-dashed border-cyan-400/35" />
+            <div className="relative flex w-full items-center justify-center bg-[#070B11]">
+              <div
+                className="relative w-full"
+                style={{ aspectRatio: `${videoDims.width} / ${videoDims.height}` }}
+              >
+                <video
+                  ref={videoRef}
+                  playsInline
+                  muted
+                  onLoadedMetadata={syncVideoDimensions}
+                  onResize={syncVideoDimensions}
+                  className={`h-full w-full object-contain ${
+                    settings.mirrorVideo ? "-scale-x-100" : ""
+                  }`}
+                />
+                <canvas
+                  ref={canvasRef}
+                  width={videoDims.width}
+                  height={videoDims.height}
+                  className="pointer-events-none absolute inset-0 h-full w-full object-contain"
+                />
+                {/* Framing guide rectangle */}
+                <div className="pointer-events-none absolute inset-5 rounded-2xl border-2 border-dashed border-cyan-400/35" />
+              </div>
               {errorMsg ? (
                 <div className="absolute inset-0 flex flex-col items-center justify-center bg-[#05070B]/90 p-6 text-center">
                   <AlertTriangle className="h-8 w-8 text-amber-400" />
@@ -232,6 +257,10 @@ export default function CalibrationPage() {
                 label: "45° Front-Side Angle (Best for all 10 categories)",
                 ok: viewOptimal,
               },
+              {
+                label: "Full-Body Distance & Frame Clearance",
+                ok: framingOptimal,
+              },
             ].map((row) => (
               <div
                 key={row.label}
@@ -281,7 +310,10 @@ export default function CalibrationPage() {
               <strong className="text-cyan-300">
                 {packet?.metrics.estimatedCameraView ?? "unknown"}
               </strong>
-              . Avoid pure 90° side views if training Wide, Narrow, or Diamond variations.
+              .{" "}
+              {packet?.framingGuidance
+                ? packet.framingGuidance
+                : "Avoid pure 90° side views if training Wide, Narrow, or Diamond variations."}
             </p>
           </div>
         </div>

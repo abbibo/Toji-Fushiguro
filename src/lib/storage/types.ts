@@ -1,5 +1,6 @@
 import { PushUpCategorySlug } from "../pushup/categories";
 import { WorkoutSessionDTO } from "../pushup/gamification";
+import { TrainingProgressState } from "../training/types";
 
 export interface UserProfile {
   id: string;
@@ -69,4 +70,5 @@ export interface ExportBundle {
   settings: AppSettings;
   sessions: WorkoutSessionDTO[];
   reminders: ReminderRule[];
+  training?: TrainingProgressState;
 }

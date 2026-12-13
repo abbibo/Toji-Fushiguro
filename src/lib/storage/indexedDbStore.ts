@@ -1,5 +1,7 @@
 import { PushUpCategorySlug } from "../pushup/categories";
 import { calculateRepXp, WorkoutSessionDTO } from "../pushup/gamification";
+import { createDefaultTrainingState } from "../training/plans";
+import { TrainingProgressState } from "../training/types";
 import { createDefaultReminders } from "./reminderScheduler";
 import { AppSettings, ExportBundle, ReminderRule, UserProfile } from "./types";
 
@@ -27,7 +29,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   audioCoaching: true,
   voiceCoaching: false,
   preferredDelegate: "AUTO",
-  modelComplexity: "lite",
+  modelComplexity: "full",
   enableOpenCvDiagnostics: true,
   cameraConsentGranted: false,
   mediaPipeTelemetryConsent: false,
@@ -40,6 +42,7 @@ interface PersistedState {
   settings: AppSettings;
   reminders: ReminderRule[];
   sessions: WorkoutSessionDTO[];
+  training: TrainingProgressState;
 }
 
 function readFallback(): PersistedState | null {
@@ -88,16 +91,24 @@ function openDb(): Promise<IDBDatabase | null> {
 
 export async function loadPersistedState(): Promise<PersistedState> {
   const todayIso = new Date().toISOString();
+  const defaultTraining = createDefaultTrainingState(todayIso.slice(0, 10));
   const defaultState: PersistedState = {
     profile: { ...DEFAULT_PROFILE, createdAt: todayIso },
     settings: { ...DEFAULT_SETTINGS },
     reminders: createDefaultReminders(todayIso.slice(0, 10)),
     sessions: [],
+    training: defaultTraining,
   };
 
   const db = await openDb();
   if (!db) {
-    return readFallback() ?? defaultState;
+    const fb = readFallback();
+    if (!fb) return defaultState;
+    return {
+      ...defaultState,
+      ...fb,
+      training: { ...defaultTraining, ...(fb.training ?? {}) },
+    };
   }
 
   return new Promise((resolve) => {
@@ -109,6 +120,7 @@ export async function loadPersistedState(): Promise<PersistedState> {
       const profileReq = metaStore.get("profile");
       const settingsReq = metaStore.get("settings");
       const remindersReq = metaStore.get("reminders");
+      const trainingReq = metaStore.get("training");
       const sessionsReq = sessStore.getAll();
 
       tx.oncomplete = () => {
@@ -123,21 +135,36 @@ export async function loadPersistedState(): Promise<PersistedState> {
         const reminders =
           (remindersReq.result as { value?: ReminderRule[] } | undefined)?.value ??
           defaultState.reminders;
+        const training = {
+          ...defaultTraining,
+          ...((trainingReq.result as { value?: Partial<TrainingProgressState> } | undefined)
+            ?.value ?? {}),
+        };
         const sessions = ((sessionsReq.result as WorkoutSessionDTO[]) ?? []).sort(
           (a, b) =>
             new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime()
         );
         db.close();
-        resolve({ profile, settings, reminders, sessions });
+        resolve({ profile, settings, reminders, sessions, training });
       };
 
       tx.onerror = () => {
         db.close();
-        resolve(readFallback() ?? defaultState);
+        const fb = readFallback();
+        resolve(
+          fb
+            ? { ...defaultState, ...fb, training: { ...defaultTraining, ...(fb.training ?? {}) } }
+            : defaultState
+        );
       };
     } catch {
       db.close();
-      resolve(readFallback() ?? defaultState);
+      const fb = readFallback();
+      resolve(
+        fb
+          ? { ...defaultState, ...fb, training: { ...defaultTraining, ...(fb.training ?? {}) } }
+          : defaultState
+      );
     }
   });
 }
@@ -145,15 +172,18 @@ export async function loadPersistedState(): Promise<PersistedState> {
 export async function savePersistedMeta(
   profile: UserProfile,
   settings: AppSettings,
-  reminders: ReminderRule[]
+  reminders: ReminderRule[],
+  training?: TrainingProgressState
 ): Promise<void> {
   const fallback = readFallback() ?? {
     profile,
     settings,
     reminders,
     sessions: [],
+    training: training ?? createDefaultTrainingState(),
   };
-  writeFallback({ ...fallback, profile, settings, reminders });
+  const nextTraining = training ?? fallback.training ?? createDefaultTrainingState();
+  writeFallback({ ...fallback, profile, settings, reminders, training: nextTraining });
 
   const db = await openDb();
   if (!db) return;
@@ -165,6 +195,9 @@ export async function savePersistedMeta(
       store.put({ key: "profile", value: profile });
       store.put({ key: "settings", value: settings });
       store.put({ key: "reminders", value: reminders });
+      if (training) {
+        store.put({ key: "training", value: training });
+      }
       tx.oncomplete = () => {
         db.close();
         resolve();
@@ -231,11 +264,12 @@ export async function wipeAllLocalData(): Promise<void> {
 export function buildExportBundle(state: PersistedState): ExportBundle {
   return {
     exportedAt: new Date().toISOString(),
-    appVersion: "2.0.0",
+    appVersion: "2.1.0",
     profile: state.profile,
     settings: state.settings,
     sessions: state.sessions,
     reminders: state.reminders,
+    training: state.training,
   };
 }
 

@@ -12,6 +12,8 @@ ApexForm AI is an on-device, camera-driven push-up coaching platform built with 
 ## Documentation
 - [Unified Product Requirements Document (PRD)](./docs/PRD.md)
 - [Real-Time Body Tracking & Pose Detection Architecture](./docs/BODY_TRACKING_ARCHITECTURE.md)
+- [Tracking Camera Audit & Improvement Plan](./docs/TRACKING_AUDIT_AND_IMPROVEMENT_PLAN.md)
+- [Tracking Camera Setup & Instruction Manual](./docs/CAMERA_TRACKING_MANUAL.md)
 - [Setup, Running & Verification Guide](./docs/SETUP_AND_TESTING.md)
 
 ## Quick Start

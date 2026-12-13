@@ -6,17 +6,21 @@ import { useParams } from "next/navigation";
 import {
   ArrowLeft,
   Award,
+  CalendarRange,
   Camera,
   CheckCircle2,
+  TrendingUp,
   XCircle,
   Zap,
 } from "lucide-react";
 import { useApp } from "./AppProvider";
 import { CATEGORY_BY_SLUG, PushUpCategorySlug } from "@/lib/pushup/categories";
+import { getTrainingPlanById } from "@/lib/training/plans";
+import { computeSlotPrescription } from "@/lib/training/progressionEngine";
 
 export function SessionSummaryView() {
   const params = useParams<{ sessionId: string }>();
-  const { sessions, tierProgress, achievements } = useApp();
+  const { sessions, tierProgress, achievements, trainingState } = useApp();
   const session = sessions.find((s) => s.id === params.sessionId);
 
   if (!session) {
@@ -58,6 +62,20 @@ export function SessionSummaryView() {
   const unlockedList = achievements
     .filter((a) => a.status === "completed")
     .slice(0, 3);
+
+  const planCtx = session.planContext;
+  const linkedPlan = planCtx
+    ? getTrainingPlanById(planCtx.planId, trainingState.customPlans)
+    : null;
+  const linkedDay =
+    linkedPlan && planCtx
+      ? linkedPlan.days.find((d) => d.id === planCtx.dayId) ?? null
+      : null;
+  const linkedWeek =
+    linkedPlan && planCtx
+      ? linkedPlan.weeks.find((w) => w.weekNumber === planCtx.weekNumber) ??
+        linkedPlan.weeks[0]
+      : null;
 
   return (
     <div className="space-y-6">
@@ -179,6 +197,59 @@ export function SessionSummaryView() {
           ))}
         </section>
       </div>
+
+      {/* Training Plan Progression Feedback (if session was part of a plan) */}
+      {planCtx && linkedPlan && linkedDay && linkedWeek ? (
+        <section className="rounded-2xl border border-emerald-500/30 bg-[#0D1219] p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <CalendarRange className="h-5 w-5 text-emerald-400" />
+              <div>
+                <h2 className="text-base font-bold text-white">
+                  Plan Progress · {planCtx.planName}
+                </h2>
+                <p className="text-xs text-slate-400">
+                  Week {planCtx.weekNumber} · {planCtx.dayTitle}
+                  {planCtx.isDeload ? " (Deload Week)" : ""}
+                </p>
+              </div>
+            </div>
+            <Link
+              href={`/plans/${linkedPlan.id}`}
+              className="rounded-xl border border-slate-700 bg-slate-900 px-3.5 py-1.5 text-xs font-semibold text-cyan-300 hover:bg-slate-800"
+            >
+              Open Weekly Plan
+            </Link>
+          </div>
+
+          <div className="grid gap-3 md:grid-cols-2">
+            {linkedDay.exercises
+              .filter((s) => !s.isWarmup)
+              .map((slot) => {
+                const nextRx = computeSlotPrescription(
+                  slot,
+                  linkedWeek,
+                  sessions
+                );
+                return (
+                  <div
+                    key={slot.id}
+                    className="rounded-xl border border-slate-800 bg-[#080B11] p-3.5 text-xs space-y-1"
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="font-bold text-white">{slot.title}</span>
+                      <span className="inline-flex items-center gap-1 font-mono font-bold text-emerald-400">
+                        <TrendingUp className="h-3.5 w-3.5" />
+                        Next: {nextRx.targetSets}×{nextRx.targetReps} ({nextRx.targetRestSec}s)
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-400">{nextRx.rationale}</p>
+                  </div>
+                );
+              })}
+          </div>
+        </section>
+      ) : null}
 
       {/* Rep-by-Rep Table */}
       <section className="rounded-2xl border border-slate-800 bg-[#0D1219] p-5">

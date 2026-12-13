@@ -5,6 +5,7 @@ import Link from "next/link";
 import {
   ArrowRight,
   Award,
+  CalendarRange,
   Camera,
   CheckCircle2,
   Flame,
@@ -17,6 +18,7 @@ import {
 import { useApp } from "@/components/AppProvider";
 import { ContributionHeatmap } from "@/components/ContributionHeatmap";
 import { PUSHUP_CATEGORIES } from "@/lib/pushup/categories";
+import { makeDayCompletionKey, toPlanDateKey } from "@/lib/training/plans";
 
 export default function DashboardPage() {
   const {
@@ -29,8 +31,25 @@ export default function DashboardPage() {
     totalVerifiedReps,
     avgFormQuality,
     categoryStats,
+    activePlan,
+    todayPlanDay,
+    activeWeekStatus,
+    trainingState,
+    clientNow,
     loadSampleHistory,
   } = useApp();
+
+  const todayCompletionKey =
+    clientNow && activePlan && todayPlanDay
+      ? makeDayCompletionKey(
+          toPlanDateKey(clientNow),
+          activePlan.id,
+          todayPlanDay.id
+        )
+      : null;
+  const completedPlanToday = Boolean(
+    todayCompletionKey && trainingState.completedDayKeys[todayCompletionKey]
+  );
 
   const dailyGoalPct = Math.min(
     100,
@@ -214,6 +233,57 @@ export default function DashboardPage() {
           </p>
         </div>
       </section>
+
+      {/* Active Training Plan / Today's Scheduled Chest Session */}
+      {activePlan && todayPlanDay && activeWeekStatus ? (
+        <section className="rounded-2xl border border-emerald-500/25 bg-gradient-to-r from-[#0C1521] via-[#0D1219] to-[#0A1018] p-5">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="space-y-1 max-w-2xl">
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <span className="inline-flex items-center gap-1.5 rounded-md bg-emerald-500/15 px-2 py-0.5 font-bold text-emerald-300">
+                  <CalendarRange className="h-3.5 w-3.5" />
+                  {activePlan.name} · Week {activeWeekStatus.weekNumber}/{activeWeekStatus.totalWeeks}
+                </span>
+                {activeWeekStatus.isDeload ? (
+                  <span className="rounded-md bg-amber-500/20 px-2 py-0.5 font-semibold text-amber-300">
+                    Deload Week
+                  </span>
+                ) : null}
+                {completedPlanToday ? (
+                  <span className="inline-flex items-center gap-1 rounded-md bg-cyan-500/20 px-2 py-0.5 font-semibold text-cyan-300">
+                    <CheckCircle2 className="h-3 w-3" /> Completed Today
+                  </span>
+                ) : null}
+              </div>
+              <h2 className="text-base font-bold text-white">
+                {todayPlanDay.weekdayLabel}: {todayPlanDay.title}
+              </h2>
+              <p className="text-xs text-slate-400">
+                {todayPlanDay.isRestDay
+                  ? todayPlanDay.notes
+                  : `${todayPlanDay.exercises.length} structured exercises · ~${todayPlanDay.estimatedMinutes} min · ${todayPlanDay.focusArea}`}
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5">
+              <Link
+                href="/plans"
+                className="rounded-xl border border-slate-700 bg-slate-900 px-3.5 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-800"
+              >
+                Weekly Schedule
+              </Link>
+              {!todayPlanDay.isRestDay ? (
+                <Link
+                  href={`/track?planId=${activePlan.id}&dayId=${todayPlanDay.id}`}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-4 py-2 text-xs font-bold text-slate-950 hover:bg-emerald-400"
+                >
+                  <Camera className="h-3.5 w-3.5" /> Start Guided Session
+                </Link>
+              ) : null}
+            </div>
+          </div>
+        </section>
+      ) : null}
 
       {/* Activity Heatmap + Category Mastery */}
       <section className="grid gap-6 lg:grid-cols-3">

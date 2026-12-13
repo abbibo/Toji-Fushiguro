@@ -2,7 +2,7 @@
 
 import React from "react";
 import Link from "next/link";
-import { ArrowRight, Star } from "lucide-react";
+import { ArrowRight, CalendarRange, Star } from "lucide-react";
 import { useApp } from "@/components/AppProvider";
 import { PUSHUP_CATEGORIES } from "@/lib/pushup/categories";
 
@@ -11,13 +11,21 @@ export default function CategoriesPage() {
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-extrabold text-white">
-          Push-Up Variation Library
-        </h1>
-        <p className="mt-1 text-sm text-slate-400">
-          All 10 variations are recognized automatically during tracking—no manual mode switching needed. Select any category to inspect biomechanical thresholds and milestones.
-        </p>
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-extrabold text-white">
+            Push-Up Variation Library
+          </h1>
+          <p className="mt-1 text-sm text-slate-400">
+            All 10 variations are recognized automatically during tracking—no manual mode switching needed. Select any category to inspect step-by-step form instructions, live biomechanical demos, muscle focus, and milestones.
+          </p>
+        </div>
+        <Link
+          href="/plans"
+          className="inline-flex items-center gap-2 rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-4 py-2 text-xs font-bold text-emerald-300 hover:bg-emerald-500/20"
+        >
+          <CalendarRange className="h-4 w-4" /> Chest & Weekly Plans
+        </Link>
       </div>
 
       <div className="grid gap-4 md:grid-cols-2">
@@ -53,6 +61,18 @@ export default function CategoriesPage() {
                 <p className="mt-3 text-xs leading-relaxed text-slate-300">
                   {cat.description}
                 </p>
+
+                <div className="mt-3 flex flex-wrap gap-1.5 text-[10px]">
+                  <span className="rounded-md border border-slate-800 bg-[#080B11] px-2 py-0.5 font-mono text-slate-300">
+                    Tempo {cat.recommendedTempo}
+                  </span>
+                  <span className="rounded-md border border-slate-800 bg-[#080B11] px-2 py-0.5 font-mono text-slate-300">
+                    Rest {cat.recommendedRestSec}s
+                  </span>
+                  <span className="rounded-md border border-slate-800 bg-[#080B11] px-2 py-0.5 text-cyan-300">
+                    {cat.targetMuscles[0]}
+                  </span>
+                </div>
               </div>
 
               <div className="mt-4 flex items-center justify-between border-t border-slate-800/80 pt-3 text-xs">

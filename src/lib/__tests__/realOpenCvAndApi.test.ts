@@ -13,21 +13,29 @@ import {
 } from "@/lib/vision/openCvDiagnostics";
 
 describe("Self-hosted CV Assets & Real OpenCV.js 5.0 WASM Integration", () => {
-  it("verifies MediaPipe WASM, PoseLandmarker lite model, and OpenCV.js assets exist locally in public/", () => {
+  it("verifies MediaPipe WASM, PoseLandmarker lite & full models, and OpenCV.js assets exist locally in public/", () => {
     const root = process.cwd();
-    const modelPath = path.join(root, "public/models/pose_landmarker_lite.task");
+    const liteModelPath = path.join(root, "public/models/pose_landmarker_lite.task");
+    const fullModelPath = path.join(root, "public/models/pose_landmarker_full.task");
     const wasmPath = path.join(root, "public/wasm/mediapipe/vision_wasm_internal.wasm");
+    const moduleWasmPath = path.join(
+      root,
+      "public/wasm/mediapipe/vision_wasm_module_internal.wasm"
+    );
     const openCvPath = path.join(root, "public/vendor/opencv/opencv.js");
 
-    expect(fs.existsSync(modelPath)).toBe(true);
-    expect(fs.statSync(modelPath).size).toBeGreaterThan(5_000_000);
+    expect(fs.existsSync(liteModelPath)).toBe(true);
+    expect(fs.statSync(liteModelPath).size).toBeGreaterThan(5_000_000);
+    expect(fs.existsSync(fullModelPath)).toBe(true);
+    expect(fs.statSync(fullModelPath).size).toBeGreaterThan(8_500_000);
     expect(fs.existsSync(wasmPath)).toBe(true);
     expect(fs.statSync(wasmPath).size).toBeGreaterThan(10_000_000);
+    expect(fs.existsSync(moduleWasmPath)).toBe(true);
     expect(fs.existsSync(openCvPath)).toBe(true);
     expect(fs.statSync(openCvPath).size).toBeGreaterThan(10_000_000);
   });
 
-  it("runs OpenCvDiagnosticsEngine with real @techstark/opencv-js WASM matrices on dark and bright frames", async () => {
+  it("runs OpenCvDiagnosticsEngine with real @techstark/opencv-js WASM matrices and low-light enhancement", async () => {
     const require = createRequire(import.meta.url);
     const cvCandidate = require("@techstark/opencv-js") as unknown;
     const cv = (await Promise.resolve(cvCandidate)) as unknown as CvNamespaceLike;
@@ -36,14 +44,14 @@ describe("Self-hosted CV Assets & Real OpenCV.js 5.0 WASM Integration", () => {
 
     const engine = new OpenCvDiagnosticsEngine(cv);
 
-    // 1. Dark uniform frame -> too_dark
+    // 1. Dark uniform frame -> too_dark + low-light enhancement lifts luminance
     const width = 64;
     const height = 48;
     const darkBuf = new Uint8ClampedArray(width * height * 4);
     for (let i = 0; i < darkBuf.length; i += 4) {
-      darkBuf[i] = 12;
-      darkBuf[i + 1] = 12;
-      darkBuf[i + 2] = 12;
+      darkBuf[i] = 16;
+      darkBuf[i + 1] = 16;
+      darkBuf[i + 2] = 16;
       darkBuf[i + 3] = 255;
     }
     const darkImg = { width, height, data: darkBuf } as ImageData;
@@ -51,6 +59,13 @@ describe("Self-hosted CV Assets & Real OpenCV.js 5.0 WASM Integration", () => {
     expect(darkDiag.openCvActive).toBe(true);
     expect(darkDiag.lightingStatus).toBe("too_dark");
     expect(darkDiag.meanLuminance).toBeLessThan(25);
+
+    const boosted = engine.enhanceLowLightImageData(
+      darkImg,
+      darkDiag.meanLuminance,
+      darkDiag.contrastStdDev
+    );
+    expect(boosted.data[0]).toBeGreaterThan(darkBuf[0] + 30);
 
     // 2. High-contrast crisp checkerboard frame -> good lighting + sharp focus + motion delta
     const sharpBuf = new Uint8ClampedArray(width * height * 4);

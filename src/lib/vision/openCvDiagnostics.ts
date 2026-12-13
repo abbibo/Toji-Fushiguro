@@ -5,6 +5,7 @@ export interface CvMatLike {
   cols: number;
   data: Uint8Array;
   data64F: Float64Array;
+  convertTo?(dst: CvMatLike, rtype: number, alpha?: number, beta?: number): void;
   delete(): void;
 }
 
@@ -28,20 +29,21 @@ export const DEFAULT_ENV_DIAGNOSTICS: EnvironmentDiagnostics = {
   lightingStatus: "good",
   sharpnessStatus: "sharp",
   openCvActive: false,
+  lowLightEnhanced: false,
 };
 
 export function classifyLighting(
   meanLuminance: number,
   contrastStdDev: number
 ): LightingStatus {
-  if (meanLuminance < 42) return "too_dark";
+  if (meanLuminance < 48) return "too_dark";
   if (meanLuminance > 228) return "too_bright";
   if (contrastStdDev < 18) return "low_contrast";
   return "good";
 }
 
 export function classifySharpness(blurVariance: number): SharpnessStatus {
-  return blurVariance < 35 ? "blurry" : "sharp";
+  return blurVariance < 32 ? "blurry" : "sharp";
 }
 
 /**
@@ -65,7 +67,6 @@ export async function loadOpenCvRuntime(
     if (!response.ok) return null;
     const scriptText = await response.text();
 
-    // Provide minimal Module hook expected by Emscripten UMD when initializing in a worker
     g.Module = g.Module ?? {};
     const indirectEval = eval;
     indirectEval(scriptText);
@@ -92,7 +93,8 @@ export async function loadOpenCvRuntime(
 
 /**
  * Analyzes frame exposure, contrast, Laplacian sharpness, and inter-frame camera
- * motion using OpenCV.js matrices with deterministic WASM heap cleanup.
+ * motion using OpenCV.js matrices, and provides adaptive gain/contrast enhancement
+ * for dim environments with deterministic WASM heap cleanup.
  */
 export class OpenCvDiagnosticsEngine {
   private cv: CvNamespaceLike | null = null;
@@ -165,7 +167,7 @@ export class OpenCvDiagnosticsEngine {
       }
       this.prevGray = gray;
       this.prevDims = { width: imageData.width, height: imageData.height };
-      gray = null; // Ownership transferred to this.prevGray
+      gray = null;
 
       return {
         meanLuminance,
@@ -175,6 +177,7 @@ export class OpenCvDiagnosticsEngine {
         lightingStatus: classifyLighting(meanLuminance, contrastStdDev),
         sharpnessStatus: classifySharpness(blurVariance),
         openCvActive: true,
+        lowLightEnhanced: false,
       };
     } catch {
       return { ...DEFAULT_ENV_DIAGNOSTICS, openCvActive: false };
@@ -187,6 +190,56 @@ export class OpenCvDiagnosticsEngine {
       lapMean?.delete();
       lapStd?.delete();
       diff?.delete();
+    }
+  }
+
+  /**
+   * Applies linear contrast & brightness gain boost (`alpha`, `beta`) via OpenCV
+   * `convertTo` when the camera scene is underexposed or flat, improving landmark
+   * visibility before MediaPipe inference.
+   */
+  public enhanceLowLightImageData(
+    imageData: ImageData,
+    meanLuminance: number,
+    contrastStdDev: number
+  ): ImageData {
+    if (!this.cv) return imageData;
+    const cv = this.cv;
+    let src: CvMatLike | null = null;
+    let dst: CvMatLike | null = null;
+
+    try {
+      src = cv.matFromImageData(imageData);
+      if (typeof src.convertTo !== "function") {
+        return imageData;
+      }
+      dst = new cv.Mat();
+
+      const targetLuma = 122;
+      const alpha = contrastStdDev < 22 ? 1.38 : meanLuminance < 52 ? 1.35 : 1.18;
+      const beta = Math.max(0, Math.min(55, targetLuma - meanLuminance * alpha));
+
+      src.convertTo(dst, -1, alpha, beta);
+
+      const copy = new Uint8ClampedArray(dst.data.length);
+      copy.set(dst.data);
+      // Preserve opaque alpha channel for RGBA canvas/MediaPipe consumption
+      for (let i = 3; i < copy.length; i += 4) {
+        copy[i] = 255;
+      }
+      if (typeof ImageData === "function") {
+        return new ImageData(copy, imageData.width, imageData.height);
+      }
+      return {
+        width: imageData.width,
+        height: imageData.height,
+        data: copy,
+      } as ImageData;
+    } catch {
+      return imageData;
+    } finally {
+      src?.delete();
+      dst?.delete();
     }
   }
 

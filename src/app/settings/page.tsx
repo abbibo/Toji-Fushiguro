@@ -68,8 +68,8 @@ export default function SettingsPage() {
               }
               className="mt-1 w-full rounded-xl border border-slate-700 bg-[#080B11] px-3 py-2 text-sm text-white"
             >
-              <option value="lite">Lite (Local Offline Bundle — Fastest)</option>
-              <option value="full">Full (Higher Precision — Online Asset)</option>
+              <option value="full">Full (Local Offline Bundle — Best Keypoint Accuracy)</option>
+              <option value="lite">Lite (Local Offline Bundle — Lowest Latency CPU)</option>
             </select>
           </div>
         </div>

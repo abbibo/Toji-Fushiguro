@@ -213,6 +213,20 @@ export function renderPoseOverlay(
   }
   ctx.restore();
 
+  // Draw bounding framing alert border if body is clipped or out of optimal distance
+  if (
+    packet.framingStatus === "edge_clipped" ||
+    packet.framingStatus === "too_close" ||
+    packet.framingStatus === "too_far"
+  ) {
+    ctx.save();
+    ctx.strokeStyle = "rgba(245, 158, 11, 0.65)";
+    ctx.lineWidth = 4;
+    ctx.setLineDash([12, 8]);
+    ctx.strokeRect(10, 10, width - 20, height - 20);
+    ctx.restore();
+  }
+
   // Draw joint nodes & problematic joint highlight rings
   ctx.save();
   for (let i = 11; i < landmarks.length; i++) {

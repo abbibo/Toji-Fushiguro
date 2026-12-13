@@ -8,6 +8,7 @@ import {
   Award,
   Bell,
   CalendarDays,
+  CalendarRange,
   Camera,
   Compass,
   Crown,
@@ -26,6 +27,7 @@ import { useApp } from "./AppProvider";
 const NAV_ITEMS = [
   { href: "/", label: "Dashboard", icon: LayoutDashboard },
   { href: "/track", label: "AI Camera Coach", icon: Camera, primary: true },
+  { href: "/plans", label: "Training Plans", icon: CalendarRange },
   { href: "/calibration", label: "Calibration", icon: Sliders },
   { href: "/categories", label: "Push-Up Library", icon: Compass },
   { href: "/activity", label: "Activity Graph", icon: CalendarDays },

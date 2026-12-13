@@ -2,8 +2,21 @@
 
 import React from "react";
 import Link from "next/link";
-import { ArrowLeft, Award, Camera, CheckCircle2, Info, ShieldAlert } from "lucide-react";
+import {
+  ArrowLeft,
+  ArrowRight,
+  Award,
+  Camera,
+  CheckCircle2,
+  Clock,
+  Info,
+  ShieldAlert,
+  TrendingUp,
+  Wind,
+} from "lucide-react";
 import { useApp } from "./AppProvider";
+import { ExerciseDemoPlayer } from "./ExerciseDemoPlayer";
+import { MuscleFocusDiagram } from "./MuscleFocusDiagram";
 import { getCategorySpec, PushUpCategorySlug } from "@/lib/pushup/categories";
 import { buildLeaderboard } from "@/lib/storage/leaderboardData";
 
@@ -85,6 +98,123 @@ export function CategoryDetailView({ slug }: { slug: PushUpCategorySlug }) {
             </p>
           </div>
         ))}
+      </div>
+
+      {/* Live Biomechanical Demonstration & Step-by-Step Instructions */}
+      <div className="grid gap-6 lg:grid-cols-[1.2fr_1fr]">
+        <section className="rounded-2xl border border-slate-800 bg-[#0D1219] p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-base font-bold text-white">
+                Interactive Form Demonstration & Tempo Pacer
+              </h2>
+              <p className="text-xs text-slate-400">
+                {spec.equipmentRequired} · Target Tempo {spec.recommendedTempo} · Rest {spec.recommendedRestSec}s
+              </p>
+            </div>
+            <span className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-[#080B11] px-2.5 py-1 text-xs text-slate-300">
+              <Clock className="h-3.5 w-3.5 text-cyan-400" />
+              {spec.recommendedRestSec}s rest
+            </span>
+          </div>
+          <ExerciseDemoPlayer
+            slug={slug}
+            tempo={spec.recommendedTempo}
+            targetReps={10}
+          />
+        </section>
+
+        <section className="rounded-2xl border border-slate-800 bg-[#0D1219] p-5 space-y-4">
+          <h2 className="text-base font-bold text-white">
+            Step-by-Step Form Instructions
+          </h2>
+          <ol className="space-y-2 text-xs text-slate-200">
+            {spec.steps.map((step, idx) => (
+              <li
+                key={step}
+                className="flex items-start gap-2.5 rounded-xl border border-slate-800 bg-[#080B11] p-3"
+              >
+                <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-emerald-500/15 font-mono text-[11px] font-bold text-emerald-400">
+                  {idx + 1}
+                </span>
+                <span className="leading-relaxed">{step}</span>
+              </li>
+            ))}
+          </ol>
+
+          <div className="flex items-start gap-2 rounded-xl border border-cyan-500/30 bg-cyan-950/20 p-3 text-xs text-cyan-200">
+            <Wind className="mt-0.5 h-4 w-4 shrink-0 text-cyan-400" />
+            <div>
+              <strong className="text-white">Breathing Cue:</strong>{" "}
+              {spec.breathingCue}
+            </div>
+          </div>
+        </section>
+      </div>
+
+      {/* Muscle Activation Diagram & Skill Ladder Progression */}
+      <div className="grid gap-6 lg:grid-cols-[1.3fr_1fr]">
+        <section className="rounded-2xl border border-slate-800 bg-[#0D1219] p-5 space-y-4">
+          <h2 className="text-base font-bold text-white">
+            Target Muscle Activation Profile
+          </h2>
+          <MuscleFocusDiagram weights={spec.muscleWeights} />
+        </section>
+
+        <section className="rounded-2xl border border-slate-800 bg-[#0D1219] p-5 space-y-4">
+          <div className="flex items-center justify-between">
+            <h2 className="text-base font-bold text-white">
+              Push-Up Skill Ladder
+            </h2>
+            <TrendingUp className="h-4 w-4 text-emerald-400" />
+          </div>
+          <p className="text-xs text-slate-400">
+            Master full-depth reps at ≥ 75% form quality before advancing to the next variation lever.
+          </p>
+          <div className="space-y-2.5">
+            {spec.easierVariationSlug ? (
+              <Link
+                href={`/categories/${spec.easierVariationSlug}`}
+                className="flex items-center justify-between rounded-xl border border-slate-800 bg-[#080B11] p-3.5 text-xs transition hover:border-slate-600"
+              >
+                <div>
+                  <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                    Easier Regression
+                  </p>
+                  <p className="mt-0.5 text-sm font-bold text-white">
+                    {getCategorySpec(spec.easierVariationSlug).name}
+                  </p>
+                </div>
+                <ArrowLeft className="h-4 w-4 text-cyan-400" />
+              </Link>
+            ) : (
+              <div className="rounded-xl border border-dashed border-slate-800 p-3 text-xs text-slate-500">
+                Foundational entry point — no easier regression needed.
+              </div>
+            )}
+
+            {spec.harderVariationSlug ? (
+              <Link
+                href={`/categories/${spec.harderVariationSlug}`}
+                className="flex items-center justify-between rounded-xl border border-emerald-500/30 bg-emerald-950/15 p-3.5 text-xs transition hover:border-emerald-400"
+              >
+                <div>
+                  <p className="text-[11px] font-semibold uppercase tracking-wider text-emerald-400">
+                    Next Harder Progression
+                  </p>
+                  <p className="mt-0.5 text-sm font-bold text-white">
+                    {getCategorySpec(spec.harderVariationSlug).name}
+                  </p>
+                </div>
+                <ArrowRight className="h-4 w-4 text-emerald-400" />
+              </Link>
+            ) : (
+              <div className="rounded-xl border border-emerald-500/30 bg-emerald-950/15 p-3 text-xs text-emerald-300">
+                Top-tier movement on this skill branch!
+              </div>
+            )}
+          </div>
+        </section>
       </div>
 
       <div className="grid gap-6 lg:grid-cols-2">

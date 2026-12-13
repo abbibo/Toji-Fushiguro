@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import {
@@ -21,6 +21,8 @@ import {
   XCircle,
 } from "lucide-react";
 import { useApp } from "./AppProvider";
+import { ExerciseGuideModal } from "./ExerciseGuideModal";
+import { GuidedWorkoutBar } from "./GuidedWorkoutBar";
 import {
   CATEGORY_BY_SLUG,
   getCategorySpec,
@@ -31,6 +33,12 @@ import {
   RepRecordDTO,
   WorkoutSessionDTO,
 } from "@/lib/pushup/gamification";
+import { getTrainingPlanById } from "@/lib/training/plans";
+import {
+  computeSlotPrescription,
+  resolveActiveWeek,
+} from "@/lib/training/progressionEngine";
+import { PlanExerciseSlot } from "@/lib/training/types";
 import {
   PushUpRepStateMachine,
   RepEngineSnapshot,
@@ -75,7 +83,62 @@ export function LiveCoachView() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const targetRepsParam = Number(searchParams.get("targetReps") ?? 0);
-  const { settings, updateSettings, addWorkoutSession } = useApp();
+  const planIdParam = searchParams.get("planId");
+  const dayIdParam = searchParams.get("dayId");
+  const {
+    settings,
+    sessions,
+    trainingState,
+    clientNow,
+    updateSettings,
+    addWorkoutSession,
+  } = useApp();
+
+  const guidedPlan = useMemo(
+    () => getTrainingPlanById(planIdParam, trainingState.customPlans),
+    [planIdParam, trainingState.customPlans]
+  );
+  const guidedDay = useMemo(
+    () =>
+      guidedPlan && dayIdParam
+        ? guidedPlan.days.find((d) => d.id === dayIdParam && !d.isRestDay) ?? null
+        : null,
+    [dayIdParam, guidedPlan]
+  );
+  const guidedWeek = useMemo(
+    () =>
+      guidedPlan && clientNow
+        ? resolveActiveWeek(guidedPlan, trainingState, clientNow)
+        : guidedPlan
+        ? {
+            weekNumber: 1,
+            totalWeeks: guidedPlan.weeks.length,
+            weekConfig: guidedPlan.weeks[0],
+            isDeload: guidedPlan.weeks[0].isDeload,
+          }
+        : null,
+    [clientNow, guidedPlan, trainingState]
+  );
+  const guidedPrescriptions = useMemo(() => {
+    if (!guidedDay || !guidedWeek) return [];
+    return guidedDay.exercises.map((slot) =>
+      computeSlotPrescription(slot, guidedWeek.weekConfig, sessions)
+    );
+  }, [guidedDay, guidedWeek, sessions]);
+
+  const [activeExIdx, setActiveExIdx] = useState(0);
+  const [activeSetIdx, setActiveSetIdx] = useState(0);
+  const [completedSetsMap, setCompletedSetsMap] = useState<
+    Record<string, boolean[]>
+  >({});
+  const [setStartVerifiedBaseline, setSetStartVerifiedBaseline] = useState(0);
+  const [guideExercise, setGuideExercise] = useState<{
+    slug: PushUpCategorySlug;
+    title?: string;
+    tempo?: string;
+    reps?: number;
+    restSec?: number;
+  } | null>(null);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -112,6 +175,20 @@ export function LiveCoachView() {
   const [hudSnapshot, setHudSnapshot] = useState<RepEngineSnapshot | null>(null);
   const [repLog, setRepLog] = useState<RepRecordDTO[]>([]);
   const [savingSession, setSavingSession] = useState(false);
+  const [videoDims, setVideoDims] = useState<{ width: number; height: number }>({
+    width: 960,
+    height: 540,
+  });
+
+  const syncVideoDimensions = useCallback(() => {
+    const v = videoRef.current;
+    if (!v || v.videoWidth <= 0 || v.videoHeight <= 0) return;
+    setVideoDims((prev) =>
+      prev.width === v.videoWidth && prev.height === v.videoHeight
+        ? prev
+        : { width: v.videoWidth, height: v.videoHeight }
+    );
+  }, []);
 
   const speakOrChime = useCallback(
     (text: string, isPositive: boolean) => {
@@ -262,6 +339,7 @@ export function LiveCoachView() {
       preferredDelegate: settings.preferredDelegate,
       modelComplexity: settings.modelComplexity,
       enableOpenCvDiagnostics: settings.enableOpenCvDiagnostics,
+      enableLowLightEnhancement: true,
       mirrorVideo: settings.mirrorVideo,
     });
     controllerRef.current = controller;
@@ -372,6 +450,14 @@ export function LiveCoachView() {
         : 0;
 
     const sessionId = `session-${Date.now()}`;
+    const completedSlotIds =
+      guidedDay?.exercises
+        .filter((slot) => {
+          const flags = completedSetsMap[slot.id];
+          return Boolean(flags && flags.some(Boolean));
+        })
+        .map((slot) => slot.id) ?? [];
+
     const session: WorkoutSessionDTO = {
       id: sessionId,
       startedAt: sessionStartedAtRef.current || new Date().toISOString(),
@@ -384,6 +470,19 @@ export function LiveCoachView() {
       categoryBreakdown,
       reps,
       source: mode,
+      ...(guidedPlan && guidedDay && guidedWeek
+        ? {
+            planContext: {
+              planId: guidedPlan.id,
+              planName: guidedPlan.name,
+              dayId: guidedDay.id,
+              dayTitle: guidedDay.title,
+              weekNumber: guidedWeek.weekNumber,
+              isDeload: guidedWeek.isDeload,
+              completedSlotIds,
+            },
+          }
+        : {}),
     };
 
     await addWorkoutSession(session);
@@ -406,6 +505,32 @@ export function LiveCoachView() {
   const rejectedReps = hudSnapshot?.rejectedCount ?? 0;
   const qualityScore = hudSnapshot?.formEvaluation.qualityScore ?? 100;
   const cueText = hudSnapshot?.statusBanner ?? effectiveStatus;
+  const repsInCurrentSet = Math.max(0, verifiedReps - setStartVerifiedBaseline);
+
+  const handleCompleteGuidedSet = () => {
+    if (!guidedDay) return;
+    const slot = guidedDay.exercises[activeExIdx];
+    const rx = guidedPrescriptions[activeExIdx];
+    if (!slot || !rx) return;
+
+    const currentFlags =
+      completedSetsMap[slot.id] ??
+      Array.from({ length: rx.targetSets }, () => false);
+    const nextFlags = currentFlags.map((v, i) => (i === activeSetIdx ? true : v));
+    setCompletedSetsMap((prev) => ({ ...prev, [slot.id]: nextFlags }));
+    setSetStartVerifiedBaseline(verifiedReps);
+
+    if (activeSetIdx < rx.targetSets - 1) {
+      setActiveSetIdx((i) => i + 1);
+    } else if (activeExIdx < guidedDay.exercises.length - 1) {
+      const nextSlot = guidedDay.exercises[activeExIdx + 1];
+      setActiveExIdx((i) => i + 1);
+      setActiveSetIdx(0);
+      if (mode === "simulator" && nextSlot) {
+        setSimPreset(getCategorySpec(nextSlot.category).simulationPreset);
+      }
+    }
+  };
 
   return (
     <div className="flex min-h-screen flex-col bg-[#05070B] text-slate-100">
@@ -518,6 +643,43 @@ export function LiveCoachView() {
         </div>
       </header>
 
+      {guidedPlan && guidedDay && guidedWeek ? (
+        <GuidedWorkoutBar
+          plan={guidedPlan}
+          day={guidedDay}
+          weekNumber={guidedWeek.weekNumber}
+          isDeload={guidedWeek.isDeload}
+          prescriptions={guidedPrescriptions}
+          activeExIdx={activeExIdx}
+          activeSetIdx={activeSetIdx}
+          completedSetsMap={completedSetsMap}
+          repsInCurrentSet={repsInCurrentSet}
+          mode={mode}
+          onSelectExercise={(idx) => {
+            setActiveExIdx(idx);
+            setActiveSetIdx(0);
+            setSetStartVerifiedBaseline(verifiedReps);
+          }}
+          onSelectSet={(setIdx) => setActiveSetIdx(setIdx)}
+          onCompleteCurrentSet={handleCompleteGuidedSet}
+          onOpenGuide={(slot: PlanExerciseSlot, rx) =>
+            setGuideExercise({
+              slug: slot.category,
+              title: slot.title,
+              tempo: rx.tempo,
+              reps: rx.targetReps,
+              restSec: rx.targetRestSec,
+            })
+          }
+          onSyncSimulator={(preset) => {
+            handleResetSet();
+            setSetStartVerifiedBaseline(0);
+            setSimPreset(preset);
+          }}
+          onPlayRestEndChime={() => speakOrChime("Rest complete, begin next set", true)}
+        />
+      ) : null}
+
       {/* Main Viewport Layout */}
       <div className="mx-auto grid w-full max-w-[1440px] flex-1 gap-4 p-4 lg:grid-cols-[1fr_340px]">
         <section className="relative flex min-h-[460px] flex-col overflow-hidden rounded-2xl border border-slate-800 bg-[#080C12] shadow-2xl">
@@ -560,35 +722,47 @@ export function LiveCoachView() {
               </div>
             </div>
           ) : (
-            <div className="relative aspect-video w-full flex-1 bg-[#070B11]">
-              {mode === "camera" ? (
-                <video
-                  ref={videoRef}
-                  playsInline
-                  muted
-                  className={`h-full w-full object-cover ${
-                    settings.mirrorVideo ? "-scale-x-100" : ""
-                  }`}
-                />
-              ) : (
-                <div
-                  className="absolute inset-0"
-                  style={{
-                    backgroundImage:
-                      "linear-gradient(to right, rgba(51,65,85,0.22) 1px, transparent 1px), linear-gradient(to bottom, rgba(51,65,85,0.22) 1px, transparent 1px), radial-gradient(circle at top, #102030 0%, #06090E 75%)",
-                    backgroundSize: "48px 48px, 48px 48px, 100% 100%",
-                  }}
-                >
-                  <div className="absolute inset-x-0 top-[73%] h-0.5 bg-emerald-500/30" />
-                </div>
-              )}
+            <div className="relative flex min-h-[420px] w-full flex-1 items-center justify-center bg-[#070B11] overflow-hidden">
+              <div
+                className="relative w-full max-h-[75vh]"
+                style={{
+                  aspectRatio:
+                    mode === "camera"
+                      ? `${videoDims.width} / ${videoDims.height}`
+                      : "16 / 9",
+                }}
+              >
+                {mode === "camera" ? (
+                  <video
+                    ref={videoRef}
+                    playsInline
+                    muted
+                    onLoadedMetadata={syncVideoDimensions}
+                    onResize={syncVideoDimensions}
+                    className={`h-full w-full object-contain ${
+                      settings.mirrorVideo ? "-scale-x-100" : ""
+                    }`}
+                  />
+                ) : (
+                  <div
+                    className="absolute inset-0"
+                    style={{
+                      backgroundImage:
+                        "linear-gradient(to right, rgba(51,65,85,0.22) 1px, transparent 1px), linear-gradient(to bottom, rgba(51,65,85,0.22) 1px, transparent 1px), radial-gradient(circle at top, #102030 0%, #06090E 75%)",
+                      backgroundSize: "48px 48px, 48px 48px, 100% 100%",
+                    }}
+                  >
+                    <div className="absolute inset-x-0 top-[73%] h-0.5 bg-emerald-500/30" />
+                  </div>
+                )}
 
-              <canvas
-                ref={canvasRef}
-                width={960}
-                height={540}
-                className="pointer-events-none absolute inset-0 h-full w-full object-cover"
-              />
+                <canvas
+                  ref={canvasRef}
+                  width={mode === "camera" ? videoDims.width : 960}
+                  height={mode === "camera" ? videoDims.height : 540}
+                  className="pointer-events-none absolute inset-0 h-full w-full object-contain"
+                />
+              </div>
 
               {/* Top-Left Giant Rep Counter & Category Classification */}
               <div className="pointer-events-none absolute left-4 top-4 flex flex-wrap items-start gap-3">
@@ -688,7 +862,10 @@ export function LiveCoachView() {
                       }
                     >
                       {hudPacket.environment.lightingStatus.replace("_", " ")}
-                    </strong>{" "}
+                    </strong>
+                    {hudPacket.environment.lowLightEnhanced ? (
+                      <span className="ml-1 text-cyan-300">(Boosted)</span>
+                    ) : null}{" "}
                     · Focus:{" "}
                     <strong
                       className={
@@ -703,8 +880,15 @@ export function LiveCoachView() {
                 ) : null}
               </div>
 
-              {/* Bottom Real-Time Coaching Cue Banner */}
+              {/* Bottom Real-Time Coaching Cue & Framing Guidance Banner */}
               <div className="pointer-events-none absolute inset-x-4 bottom-4 flex flex-col items-center gap-2">
+                {hudPacket?.framingGuidance &&
+                hudPacket.framingStatus !== "optimal" ? (
+                  <div className="rounded-xl border border-cyan-500/40 bg-cyan-950/90 px-4 py-1.5 text-center text-xs font-medium text-cyan-200 backdrop-blur-md">
+                    {hudPacket.framingGuidance}
+                  </div>
+                ) : null}
+
                 {hudSnapshot?.fatigueWarning ? (
                   <div className="rounded-xl border border-amber-500/50 bg-amber-950/90 px-4 py-2 text-center text-xs font-medium text-amber-200 backdrop-blur-md">
                     {hudSnapshot.fatigueWarning}
@@ -967,6 +1151,17 @@ export function LiveCoachView() {
           </div>
         </aside>
       </div>
+
+      {guideExercise ? (
+        <ExerciseGuideModal
+          slug={guideExercise.slug}
+          titleOverride={guideExercise.title}
+          tempo={guideExercise.tempo}
+          targetReps={guideExercise.reps}
+          restSec={guideExercise.restSec}
+          onClose={() => setGuideExercise(null)}
+        />
+      ) : null}
     </div>
   );
 }
